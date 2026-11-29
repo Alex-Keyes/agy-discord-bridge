@@ -35,7 +35,12 @@ import {
 import { DiscordSubagentStatusBoard } from './discord-status.ts'
 import { DiscordToolbox } from './discord-tools.ts'
 import { startDiscordMcpServer } from './mcp-server.ts'
-import { GitHubPrWatcher, isPrWebhookCandidate } from './pr-watcher.ts'
+import {
+  GitHubPrWatcher,
+  isPrWebhookCandidate,
+  shouldObserveExternalBotThreadMessage,
+  shouldObserveUnmentionedThreadMessage,
+} from './pr-watcher.ts'
 import {
   evaluateGroupPolicy,
   needsMentionCheck,
@@ -141,6 +146,18 @@ prWatcher = new GitHubPrWatcher({
   pollIntervalMs: runtime.prWatchIntervalMs,
   archiveOnClose: runtime.prWatchArchiveOnClose,
   ghBin: runtime.ghBin,
+  hasActiveWork: threadId => {
+    if (!subagents) return false
+    const { running, queued } = subagents.getSummary()
+    return (
+      running.some(
+        r => r.threadId === threadId || r.deliveryChatId === threadId || r.chatId === threadId,
+      ) ||
+      queued.some(
+        r => r.threadId === threadId || r.deliveryChatId === threadId || r.chatId === threadId,
+      )
+    )
+  },
   archiveThread: async (threadId, notice) => {
     return await toolbox.archiveThread(threadId, {
       message: notice,
@@ -810,6 +827,14 @@ client.on('threadDelete', thread => {
 client.on('messageCreate', msg => {
   if (msg.type === MessageType.ThreadStarterMessage) return
   if (isPrWebhookCandidate(msg, client.user?.id)) {
+    if (
+      msg.channel.isThread() &&
+      shouldObserveExternalBotThreadMessage(msg, accessStore.load().groups)
+    ) {
+      prWatcher.observeText(msg.channelId, msg.content, {
+        parentChannelId: msg.channel.parentId,
+      })
+    }
     void prWatcher.handleDiscordMessage(msg).catch(err => {
       process.stderr.write(`[bridge] PR webhook handling failed: ${err}\n`)
     })
@@ -825,7 +850,17 @@ async function handleInbound(msg: Message): Promise<void> {
   const getRef = createRefFetcher(msg)
   const result = await gate(msg, getRef)
 
-  if (result.action === 'drop') return
+  if (result.action === 'drop') {
+    if (
+      msg.channel.isThread() &&
+      shouldObserveUnmentionedThreadMessage(msg, accessStore.load().groups)
+    ) {
+      prWatcher.observeText(msg.channelId, msg.content, {
+        parentChannelId: msg.channel.parentId,
+      })
+    }
+    return
+  }
 
   if (result.action === 'pair') {
     const lead = result.isResend ? 'Still pending' : 'Pairing required'

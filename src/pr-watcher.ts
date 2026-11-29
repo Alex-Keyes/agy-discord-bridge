@@ -103,6 +103,8 @@ export interface GitHubPrWatcherDeps {
   preexistingMergeGraceMs?: number
   now?: () => number
   checkPrStatus?: (ref: GitHubPrRef) => Promise<GitHubPrStatus>
+  /** Optional check to defer archiving while active work (e.g. a subagent) is still running for this thread. */
+  hasActiveWork?: (threadId: string) => boolean
   archiveThread: (threadId: string, notice: string) => Promise<ArchiveThreadOutcome | void>
   log?: (msg: string) => void
   logError?: (msg: string) => void
@@ -208,6 +210,55 @@ export function isPrWebhookCandidate(
   if (msg.webhookId) return true
   if (msg.author?.bot && (!selfBotId || msg.author.id !== selfBotId)) return true
   return false
+}
+
+/**
+ * Returns true if a non-webhook bot message posted in an opted-in thread should
+ * be scanned for GitHub PR URLs (skipping merge/close webhook-style events).
+ */
+export function shouldObserveExternalBotThreadMessage(
+  msg: DiscordWebhookMessageLike & {
+    channel?: { isThread?: () => boolean; parentId?: string | null } | null
+  },
+  groups: Readonly<Record<string, unknown>>,
+): boolean {
+  if (msg.webhookId) return false
+  if (!msg.content?.trim()) return false
+  if (!msg.channel?.isThread?.()) return false
+  const parentId = msg.channel.parentId
+  const optedIn = Boolean(
+    (parentId && groups[parentId]) || (msg.channelId && groups[msg.channelId]),
+  )
+  if (!optedIn) return false
+  if (parseGitHubWebhookPrEvents(msg).length > 0) return false
+  return true
+}
+
+/**
+ * Returns true if a human message in an opted-in thread that was dropped by
+ * mention gating should still be passively scanned for GitHub PR URLs.
+ */
+export function shouldObserveUnmentionedThreadMessage(
+  msg: {
+    content?: string | null
+    author?: { id?: string | null } | null
+    channelId?: string
+    channel?: { isThread?: () => boolean; parentId?: string | null } | null
+  },
+  groups: Readonly<Record<string, { allowFrom?: string[] } | undefined>>,
+): boolean {
+  const content = msg.content?.trim()
+  if (!content || content.startsWith('!agy')) return false
+  if (!msg.channel?.isThread?.()) return false
+  const policyChannelId = msg.channel.parentId ?? msg.channelId
+  if (!policyChannelId) return false
+  const policy = groups[policyChannelId]
+  if (!policy) return false
+  const allowFrom = policy.allowFrom ?? []
+  if (allowFrom.length > 0 && (!msg.author?.id || !allowFrom.includes(msg.author.id))) {
+    return false
+  }
+  return true
 }
 
 function parseBracketRepoTag(raw: string): { owner?: string; repo: string } | null {
@@ -831,6 +882,7 @@ export class GitHubPrWatcher {
   private readonly preexistingMergeGraceMs: number
   private readonly now: () => number
   private readonly checkPrStatus: (ref: GitHubPrRef) => Promise<GitHubPrStatus>
+  private readonly hasActiveWork?: (threadId: string) => boolean
   private readonly archiveThread: (
     threadId: string,
     notice: string,
@@ -859,6 +911,7 @@ export class GitHubPrWatcher {
     this.now = deps.now ?? (() => Date.now())
     this.checkPrStatus =
       deps.checkPrStatus ?? (ref => checkGitHubPrStatus(ref, { ghBin: deps.ghBin }))
+    this.hasActiveWork = deps.hasActiveWork
     this.archiveThread = deps.archiveThread
     this.log = deps.log ?? (msg => console.log(`[pr-watcher] ${msg}`))
     this.logError = deps.logError ?? (msg => process.stderr.write(`[pr-watcher] ${msg}\n`))
@@ -1086,10 +1139,10 @@ export class GitHubPrWatcher {
           for (const { key, entry } of matched) {
             if (!this.entries.has(key)) continue
             this.log(
-              `webhook detected merge for ${entry.owner}/${entry.repo}#${entry.number} (${event.via}); archiving thread ${entry.threadId}`,
+              `webhook detected merge for ${entry.owner}/${entry.repo}#${entry.number} (${event.via}) for thread ${entry.threadId}`,
             )
             const notice = `✅ PR #${entry.number} merged — archiving thread.`
-            const outcome = await this.tryArchiveEntry(key, entry, notice)
+            const outcome = await this.tryArchiveEntry(key, entry, notice, 'merged')
             if (outcome.dirty) dirty = true
             if (outcome.archived) result.archivedThreads.push(entry.threadId)
           }
@@ -1320,7 +1373,7 @@ export class GitHubPrWatcher {
         }
 
         const notice = `✅ PR #${entry.number} merged — archiving thread.`
-        const outcome = await this.tryArchiveEntry(key, entry, notice)
+        const outcome = await this.tryArchiveEntry(key, entry, notice, 'merged')
         if (outcome.dirty) dirty = true
         if (outcome.archived) archivedThreads.push(entry.threadId)
         continue
@@ -1352,7 +1405,7 @@ export class GitHubPrWatcher {
       }
 
       const notice = `🚫 PR #${entry.number} closed — archiving thread.`
-      const outcome = await this.tryArchiveEntry(key, entry, notice)
+      const outcome = await this.tryArchiveEntry(key, entry, notice, 'closed')
       if (outcome.dirty) dirty = true
       if (outcome.archived) archivedThreads.push(entry.threadId)
     }
@@ -1360,21 +1413,66 @@ export class GitHubPrWatcher {
     return { dirty, archivedThreads }
   }
 
+  private getOtherEntriesForThread(threadId: string, excludeKey: string): TrackedPrEntry[] {
+    const others: TrackedPrEntry[] = []
+    for (const [k, e] of this.entries) {
+      if (k !== excludeKey && e.threadId === threadId) {
+        others.push(e)
+      }
+    }
+    return others
+  }
+
   private async tryArchiveEntry(
     key: string,
     entry: TrackedPrEntry,
     notice: string,
+    finishVerb: 'merged' | 'closed' = 'merged',
   ): Promise<{ dirty: boolean; archived: boolean }> {
     if (this.archivingThreads.has(entry.threadId)) {
       return { dirty: false, archived: false }
     }
+
+    // If other PRs are still tracked on this thread (e.g. rollup thread), untrack
+    // only the finished PR and keep the thread open until the last PR finishes.
+    const otherEntries = this.getOtherEntriesForThread(entry.threadId, key)
+    if (otherEntries.length > 0) {
+      this.entries.delete(key)
+      this.rememberIgnored(key)
+      this.log(
+        `PR ${entry.owner}/${entry.repo}#${entry.number} ${finishVerb} in thread ${entry.threadId}, but ${otherEntries.length} other PR(s) remain tracked; keeping thread open.`,
+      )
+      return { dirty: true, archived: false }
+    }
+
+    // Defer archiving while active work (e.g. a running/queued subagent) is still targeting this thread.
+    if (this.hasActiveWork?.(entry.threadId)) {
+      this.log(
+        `PR ${entry.owner}/${entry.repo}#${entry.number} ${finishVerb} in thread ${entry.threadId}, but active work is still running; deferring archive.`,
+      )
+      return { dirty: false, archived: false }
+    }
+
     this.archivingThreads.add(entry.threadId)
+    const threadKeysBeforeArchive: string[] = [key]
+    for (const [k, e] of this.entries) {
+      if (e.threadId === entry.threadId && k !== key) {
+        threadKeysBeforeArchive.push(k)
+      }
+    }
     try {
       const outcome = await this.archiveThread(entry.threadId, notice)
-      // Untrack all PR watches for this thread now that it is archived.
+      // Untrack all PR watches for this thread now that it is archived, and
+      // ignore them for auto-detection so reopening the thread and mentioning
+      // the same PR URL within preexistingMergeGraceMs does not re-archive in a loop.
+      for (const k of threadKeysBeforeArchive) {
+        this.entries.delete(k)
+        this.rememberIgnored(k)
+      }
       for (const [k, e] of this.entries) {
         if (e.threadId === entry.threadId) {
           this.entries.delete(k)
+          this.rememberIgnored(k)
         }
       }
       if (outcome?.alreadyArchived) {
@@ -1390,9 +1488,14 @@ export class GitHubPrWatcher {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (isDiscordMissingOrNotThreadError(err)) {
+        for (const k of threadKeysBeforeArchive) {
+          this.entries.delete(k)
+          this.rememberIgnored(k)
+        }
         for (const [k, e] of this.entries) {
           if (e.threadId === entry.threadId) {
             this.entries.delete(k)
+            this.rememberIgnored(k)
           }
         }
         this.logError(`thread ${entry.threadId} is gone or not a thread; untracked (${msg})`)
@@ -1406,6 +1509,7 @@ export class GitHubPrWatcher {
       )
       if (entry.consecutiveErrors >= limit) {
         this.entries.delete(key)
+        this.rememberIgnored(key)
       }
       return { dirty: true, archived: false }
     } finally {

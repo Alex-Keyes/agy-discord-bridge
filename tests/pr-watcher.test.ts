@@ -12,6 +12,8 @@ import {
   isPrWebhookCandidate,
   parseGitHubPrUrl,
   parseGitHubWebhookPrEvents,
+  shouldObserveExternalBotThreadMessage,
+  shouldObserveUnmentionedThreadMessage,
 } from '../src/pr-watcher.ts'
 
 const tempDirs: string[] = []
@@ -751,5 +753,369 @@ describe('GitHub Discord webhook PR merge detection', () => {
 
     expect(archived).toHaveLength(1)
     expect(watcher.size).toBe(0)
+  })
+
+  test('prevents re-archive loop when a reopened thread re-mentions the same PR URL within grace window', async () => {
+    const archived: Array<{ threadId: string; notice: string }> = []
+    let nowMs = 1_750_000_000_000
+    const mergedAt = new Date(nowMs + 10_000).toISOString()
+
+    let watcher!: GitHubPrWatcher
+    watcher = new GitHubPrWatcher({
+      persist: false,
+      now: () => nowMs,
+      checkPrStatus: async () => ({ state: 'MERGED', mergedAt }),
+      archiveThread: async (threadId, notice) => {
+        archived.push({ threadId, notice })
+        // Mirror DiscordToolbox.onThreadArchived -> prWatcher.untrackThread(threadId)
+        watcher.untrackThread(threadId)
+        return { alreadyArchived: false }
+      },
+      log: () => {},
+      logError: () => {},
+    })
+
+    watcher.observeText('t-reopen', 'Opened https://github.com/org/repo/pull/55')
+    nowMs += 15_000
+    await watcher.pollOnce()
+    expect(archived).toEqual([
+      { threadId: 't-reopen', notice: '✅ PR #55 merged — archiving thread.' },
+    ])
+    expect(watcher.size).toBe(0)
+
+    // Thread is reopened 30s later (well within the 10m preexistingMergeGraceMs)
+    // and a follow-up message mentions the same PR URL -> must NOT re-track or re-archive
+    nowMs += 30_000
+    const reAdded = watcher.observeText(
+      't-reopen',
+      'Following up on https://github.com/org/repo/pull/55 after reopening',
+    )
+    expect(reAdded).toHaveLength(0)
+    expect(watcher.size).toBe(0)
+
+    await watcher.pollOnce()
+    expect(archived).toHaveLength(1)
+
+    // Explicit watch_pr / !agy watch still overrides ignoredKeys
+    const explicit = watcher.trackFromUrl('t-reopen', 'https://github.com/org/repo/pull/55')
+    expect(explicit.tracked).toBe(true)
+    await watcher.pollOnce()
+    expect(archived).toHaveLength(2)
+  })
+
+  test('keeps multi-PR threads open until the last tracked PR finishes (poll, webhook, and close)', async () => {
+    const archived: Array<{ threadId: string; notice: string }> = []
+    const nowMs = 1_750_000_000_000
+    const statuses = new Map<number, GitHubPrStatus>([
+      [101, { state: 'MERGED', mergedAt: new Date(nowMs).toISOString() }],
+      [102, { state: 'OPEN' }],
+      [201, { state: 'OPEN' }],
+      [202, { state: 'OPEN' }],
+    ])
+
+    const watcher = new GitHubPrWatcher({
+      persist: false,
+      now: () => nowMs,
+      checkPrStatus: async ref => statuses.get(ref.number) ?? { state: 'OPEN' },
+      archiveThread: async (threadId, notice) => {
+        archived.push({ threadId, notice })
+        return { alreadyArchived: false }
+      },
+      log: () => {},
+      logError: () => {},
+    })
+
+    // 1. Poll path: rollup thread with PR #101 and PR #102
+    watcher.observeText(
+      't-rollup',
+      'Tracking https://github.com/org/repo/pull/101 and https://github.com/org/repo/pull/102',
+    )
+    expect(watcher.getEntries('t-rollup')).toHaveLength(2)
+
+    await watcher.pollOnce()
+    // PR #101 merged -> untracked & ignored, but thread stays open while #102 is open
+    expect(archived).toEqual([])
+    expect(watcher.getEntries('t-rollup').map(e => e.number)).toEqual([102])
+    // Re-mentioning #101 does not re-track it
+    expect(watcher.observeText('t-rollup', 'https://github.com/org/repo/pull/101')).toHaveLength(0)
+
+    // Now PR #102 (last remaining PR) merges -> thread archives
+    statuses.set(102, { state: 'MERGED', mergedAt: new Date(nowMs + 5_000).toISOString() })
+    await watcher.pollOnce()
+    expect(archived).toEqual([
+      { threadId: 't-rollup', notice: '✅ PR #102 merged — archiving thread.' },
+    ])
+    expect(watcher.getEntries('t-rollup')).toHaveLength(0)
+
+    // 2. Webhook path: thread tracking #201 and #202
+    watcher.observeText(
+      't-wh-rollup',
+      'https://github.com/org/repo/pull/201 https://github.com/org/repo/pull/202',
+    )
+    const wh1 = await watcher.handleDiscordMessage({
+      webhookId: 'wh-1',
+      embeds: [
+        {
+          title: '[org/repo] Pull request merged: #201 First PR',
+          url: 'https://github.com/org/repo/pull/201',
+        },
+      ],
+    })
+    expect(wh1).toEqual({ matchedPrs: 1, archivedThreads: [], verifiedPrs: 0 })
+    expect(watcher.getEntries('t-wh-rollup').map(e => e.number)).toEqual([202])
+
+    const wh2 = await watcher.handleDiscordMessage({
+      webhookId: 'wh-1',
+      embeds: [
+        {
+          title: '[org/repo] Pull request merged: #202 Second PR',
+          url: 'https://github.com/org/repo/pull/202',
+        },
+      ],
+    })
+    expect(wh2).toEqual({ matchedPrs: 1, archivedThreads: ['t-wh-rollup'], verifiedPrs: 0 })
+    expect(archived).toEqual([
+      { threadId: 't-rollup', notice: '✅ PR #102 merged — archiving thread.' },
+      { threadId: 't-wh-rollup', notice: '✅ PR #202 merged — archiving thread.' },
+    ])
+
+    // 3. archiveOnClose path: last PR closing archives thread
+    const archivedClose: Array<{ threadId: string; notice: string }> = []
+    const closeStatuses = new Map<number, GitHubPrStatus>([
+      [301, { state: 'MERGED', mergedAt: new Date(nowMs).toISOString() }],
+      [302, { state: 'OPEN' }],
+    ])
+    const closeWatcher = new GitHubPrWatcher({
+      persist: false,
+      archiveOnClose: true,
+      now: () => nowMs,
+      checkPrStatus: async ref => closeStatuses.get(ref.number) ?? { state: 'OPEN' },
+      archiveThread: async (threadId, notice) => {
+        archivedClose.push({ threadId, notice })
+        return { alreadyArchived: false }
+      },
+      log: () => {},
+      logError: () => {},
+    })
+    closeWatcher.observeText(
+      't-close-multi',
+      'https://github.com/org/repo/pull/301 https://github.com/org/repo/pull/302',
+    )
+    await closeWatcher.pollOnce()
+    expect(archivedClose).toEqual([])
+    expect(closeWatcher.getEntries('t-close-multi').map(e => e.number)).toEqual([302])
+
+    closeStatuses.set(302, { state: 'CLOSED', closedAt: new Date(nowMs + 5_000).toISOString() })
+    await closeWatcher.pollOnce()
+    expect(archivedClose).toEqual([
+      { threadId: 't-close-multi', notice: '🚫 PR #302 closed — archiving thread.' },
+    ])
+  })
+
+  test('defers archiving while hasActiveWork reports running/queued work on the thread', async () => {
+    const archived: Array<{ threadId: string; notice: string }> = []
+    const busyThreads = new Set<string>(['t-busy'])
+    const nowMs = 1_750_000_000_000
+
+    const watcher = new GitHubPrWatcher({
+      persist: false,
+      now: () => nowMs,
+      hasActiveWork: threadId => busyThreads.has(threadId),
+      checkPrStatus: async () => ({ state: 'MERGED', mergedAt: new Date(nowMs).toISOString() }),
+      archiveThread: async (threadId, notice) => {
+        archived.push({ threadId, notice })
+        return { alreadyArchived: false }
+      },
+      log: () => {},
+      logError: () => {},
+    })
+
+    watcher.observeText('t-busy', 'Working on https://github.com/org/repo/pull/400')
+
+    // Merge webhook arrives mid-run -> deferred, entry stays tracked
+    const whRes = await watcher.handleDiscordMessage({
+      webhookId: 'wh-1',
+      embeds: [
+        {
+          title: '[org/repo] Pull request merged: #400 Busy PR',
+          url: 'https://github.com/org/repo/pull/400',
+        },
+      ],
+    })
+    expect(whRes).toEqual({ matchedPrs: 1, archivedThreads: [], verifiedPrs: 0 })
+    expect(archived).toEqual([])
+    expect(watcher.getEntries('t-busy')).toHaveLength(1)
+
+    // Fallback poll while still busy -> still deferred
+    await watcher.pollOnce()
+    expect(archived).toEqual([])
+    expect(watcher.getEntries('t-busy')).toHaveLength(1)
+
+    // Worker finishes -> next poll archives cleanly
+    busyThreads.delete('t-busy')
+    await watcher.pollOnce()
+    expect(archived).toEqual([
+      { threadId: 't-busy', notice: '✅ PR #400 merged — archiving thread.' },
+    ])
+    expect(watcher.size).toBe(0)
+  })
+})
+
+describe('Thread PR URL observation helpers', () => {
+  test('shouldObserveExternalBotThreadMessage allows non-webhook bots in opted-in threads and skips webhooks/merges', () => {
+    const groups = { 'parent-1': { requireMention: true, allowFrom: [] } }
+    const optedThread = { isThread: () => true, parentId: 'parent-1' }
+    const unoptedThread = { isThread: () => true, parentId: 'parent-other' }
+    const guildCh = { isThread: () => false, parentId: null }
+
+    // External bot (e.g. Claude) posting a PR link in an opted-in thread -> observe
+    expect(
+      shouldObserveExternalBotThreadMessage(
+        {
+          webhookId: null,
+          channelId: 't-1',
+          author: { id: 'claude-bot', bot: true },
+          content: 'Opened PR https://github.com/org/repo/pull/77',
+          channel: optedThread,
+        },
+        groups,
+      ),
+    ).toBe(true)
+
+    // Webhook message -> skip (handled by handleDiscordMessage only)
+    expect(
+      shouldObserveExternalBotThreadMessage(
+        {
+          webhookId: 'wh-1',
+          channelId: 't-1',
+          content: 'https://github.com/org/repo/pull/77',
+          channel: optedThread,
+        },
+        groups,
+      ),
+    ).toBe(false)
+
+    // Non-webhook bot announcing a PR merge -> skip observeText (avoid re-tracking on merge event)
+    expect(
+      shouldObserveExternalBotThreadMessage(
+        {
+          webhookId: null,
+          channelId: 't-1',
+          author: { id: 'gh-bot', bot: true },
+          content: '[org/repo] Pull request merged: #77 https://github.com/org/repo/pull/77',
+          channel: optedThread,
+        },
+        groups,
+      ),
+    ).toBe(false)
+
+    // Un-opted-in parent channel or non-thread -> skip
+    expect(
+      shouldObserveExternalBotThreadMessage(
+        {
+          webhookId: null,
+          channelId: 't-2',
+          content: 'https://github.com/org/repo/pull/77',
+          channel: unoptedThread,
+        },
+        groups,
+      ),
+    ).toBe(false)
+    expect(
+      shouldObserveExternalBotThreadMessage(
+        {
+          webhookId: null,
+          channelId: 'parent-1',
+          content: 'https://github.com/org/repo/pull/77',
+          channel: guildCh,
+        },
+        groups,
+      ),
+    ).toBe(false)
+  })
+
+  test('shouldObserveUnmentionedThreadMessage observes opted-in threads for allowed users while skipping commands and unauthorized users', () => {
+    const groups = {
+      'parent-open': { requireMention: true, allowFrom: [] },
+      'parent-restricted': { requireMention: true, allowFrom: ['u-allowed'] },
+    }
+    const openThread = { isThread: () => true, parentId: 'parent-open' }
+    const restrictedThread = { isThread: () => true, parentId: 'parent-restricted' }
+    const unoptedThread = { isThread: () => true, parentId: 'parent-nope' }
+    const guildCh = { isThread: () => false, parentId: null }
+
+    expect(
+      shouldObserveUnmentionedThreadMessage(
+        {
+          channelId: 't-1',
+          author: { id: 'u-anyone' },
+          content: 'Here is the PR: https://github.com/org/repo/pull/88',
+          channel: openThread,
+        },
+        groups,
+      ),
+    ).toBe(true)
+
+    expect(
+      shouldObserveUnmentionedThreadMessage(
+        {
+          channelId: 't-2',
+          author: { id: 'u-allowed' },
+          content: 'https://github.com/org/repo/pull/88',
+          channel: restrictedThread,
+        },
+        groups,
+      ),
+    ).toBe(true)
+
+    // Sender not in allowFrom -> skip
+    expect(
+      shouldObserveUnmentionedThreadMessage(
+        {
+          channelId: 't-2',
+          author: { id: 'u-stranger' },
+          content: 'https://github.com/org/repo/pull/88',
+          channel: restrictedThread,
+        },
+        groups,
+      ),
+    ).toBe(false)
+
+    // !agy command -> skip (so unwatch commands don't re-track)
+    expect(
+      shouldObserveUnmentionedThreadMessage(
+        {
+          channelId: 't-1',
+          author: { id: 'u-anyone' },
+          content: '!agy watch unwatch https://github.com/org/repo/pull/88',
+          channel: openThread,
+        },
+        groups,
+      ),
+    ).toBe(false)
+
+    // Un-opted-in channel or non-thread -> skip
+    expect(
+      shouldObserveUnmentionedThreadMessage(
+        {
+          channelId: 't-3',
+          author: { id: 'u-anyone' },
+          content: 'https://github.com/org/repo/pull/88',
+          channel: unoptedThread,
+        },
+        groups,
+      ),
+    ).toBe(false)
+    expect(
+      shouldObserveUnmentionedThreadMessage(
+        {
+          channelId: 'parent-open',
+          author: { id: 'u-anyone' },
+          content: 'https://github.com/org/repo/pull/88',
+          channel: guildCh,
+        },
+        groups,
+      ),
+    ).toBe(false)
   })
 })

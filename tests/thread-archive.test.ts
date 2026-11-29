@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { ChannelType, type Client } from 'discord.js'
+import { ChannelType, PermissionFlagsBits, type Client } from 'discord.js'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -23,6 +23,7 @@ afterEach(() => {
 interface MockThread {
   id: string
   parentId: string
+  ownerId?: string | null
   type: ChannelType
   archived: boolean
   locked: boolean
@@ -31,6 +32,7 @@ interface MockThread {
   editError?: Error & { code?: number }
   isTextBased(): boolean
   isThread(): boolean
+  permissionsFor?: (target: unknown) => { has(bit: bigint): boolean } | null
   send(opts: { content: string }): Promise<{ id: string }>
   edit(opts: Record<string, unknown>): Promise<MockThread>
   messages: {
@@ -38,11 +40,21 @@ interface MockThread {
   }
 }
 
-function createMockThread(id: string, parentId: string, opts?: { archived?: boolean; locked?: boolean }): MockThread {
+function createMockThread(
+  id: string,
+  parentId: string,
+  opts?: {
+    archived?: boolean
+    locked?: boolean
+    ownerId?: string | null
+    hasManageThreads?: boolean
+  },
+): MockThread {
   let msgSeq = 0
   const thread: MockThread = {
     id,
     parentId,
+    ...(opts?.ownerId !== undefined ? { ownerId: opts.ownerId } : {}),
     type: ChannelType.PublicThread,
     archived: opts?.archived ?? false,
     locked: opts?.locked ?? false,
@@ -50,6 +62,14 @@ function createMockThread(id: string, parentId: string, opts?: { archived?: bool
     editCalls: [],
     isTextBased: () => true,
     isThread: () => true,
+    ...(opts?.hasManageThreads !== undefined
+      ? {
+          permissionsFor: () => ({
+            has: (bit: bigint) =>
+              bit === PermissionFlagsBits.ManageThreads ? Boolean(opts.hasManageThreads) : false,
+          }),
+        }
+      : {}),
     async send(payload) {
       thread.sentMessages.push(payload.content)
       return { id: `msg-${++msgSeq}` }
@@ -90,7 +110,11 @@ function createMockTextChannel(id: string) {
   }
 }
 
-function setupToolbox(channels: Map<string, unknown>, allowedGroups: string[]) {
+function setupToolbox(
+  channels: Map<string, unknown>,
+  allowedGroups: string[],
+  options?: { botUserId?: string },
+) {
   const stateDir = makeTempDir()
   const access = defaultAccess()
   for (const g of allowedGroups) {
@@ -112,6 +136,7 @@ function setupToolbox(channels: Map<string, unknown>, allowedGroups: string[]) {
   const archivedThreads: string[] = []
 
   const mockClient = {
+    ...(options?.botUserId ? { user: { id: options.botUserId } } : {}),
     channels: {
       async fetch(id: string) {
         return channels.get(id) ?? null
@@ -216,6 +241,59 @@ describe('DiscordToolbox archive_thread & watch_pr', () => {
     const res = await toolbox.callTool('archive_thread', { thread_id: 'thread-perm' })
     expect(res.isError).toBe(true)
     expect(res.content[0]?.text).toContain('Manage Threads')
+  })
+
+  test('archiveThread pre-checks Manage Threads permission before posting finalMessage', async () => {
+    const nonOwnedNoPerm = createMockThread('thread-noperm', 'parent-1', {
+      ownerId: 'human-1',
+      hasManageThreads: false,
+    })
+    const ownedNoPerm = createMockThread('thread-owned', 'parent-1', {
+      ownerId: 'bot-1',
+      hasManageThreads: false,
+    })
+    const nonOwnedWithPerm = createMockThread('thread-managed', 'parent-1', {
+      ownerId: 'human-1',
+      hasManageThreads: true,
+    })
+
+    const { toolbox } = setupToolbox(
+      new Map<string, unknown>([
+        ['thread-noperm', nonOwnedNoPerm],
+        ['thread-owned', ownedNoPerm],
+        ['thread-managed', nonOwnedWithPerm],
+      ]),
+      ['parent-1'],
+      { botUserId: 'bot-1' },
+    )
+
+    // Missing permission on someone else's thread -> fails BEFORE sending finalMessage
+    await expect(
+      toolbox.archiveThread('thread-noperm', {
+        message: '✅ PR #42 merged — archiving thread.',
+      }),
+    ).rejects.toThrow(
+      'Missing Permissions — check that the bot has Manage Threads permission in this channel',
+    )
+    expect(nonOwnedNoPerm.sentMessages).toEqual([])
+    expect(nonOwnedNoPerm.editCalls).toEqual([])
+    expect(nonOwnedNoPerm.archived).toBe(false)
+
+    // Bot owns the thread -> succeeds even without Manage Threads permission
+    const ownedRes = await toolbox.archiveThread('thread-owned', {
+      message: '✅ PR #43 merged — archiving thread.',
+    })
+    expect(ownedRes.sentMessageIds).toHaveLength(1)
+    expect(ownedNoPerm.sentMessages).toEqual(['✅ PR #43 merged — archiving thread.'])
+    expect(ownedNoPerm.archived).toBe(true)
+
+    // Bot has Manage Threads permission on someone else's thread -> succeeds
+    const managedRes = await toolbox.archiveThread('thread-managed', {
+      message: '✅ PR #44 merged — archiving thread.',
+    })
+    expect(managedRes.sentMessageIds).toHaveLength(1)
+    expect(nonOwnedWithPerm.sentMessages).toEqual(['✅ PR #44 merged — archiving thread.'])
+    expect(nonOwnedWithPerm.archived).toBe(true)
   })
 
   test('detects PR URLs from reply, edit_message, and spawn_subagent, and supports watch_pr tool', async () => {

@@ -1,5 +1,6 @@
 import {
   ChannelType,
+  PermissionFlagsBits,
   type Attachment,
   type Client,
   type Emoji,
@@ -873,8 +874,30 @@ export class DiscordToolbox {
       }
     }
 
+    const willSendFinalMessage = Boolean(finalMessage && (!alreadyArchived || !ch.locked))
+    const willNeedEdit = !alreadyArchived || willSendFinalMessage || (wantLocked && !ch.locked)
+
+    // Pre-check Manage Threads permission before sending a closing notice so we
+    // never leave a misleading "archiving thread" message if ch.edit() will fail.
+    if (willNeedEdit) {
+      const botUser = this.client.user
+      if (
+        botUser &&
+        typeof ch.permissionsFor === 'function' &&
+        ch.ownerId != null &&
+        ch.ownerId !== botUser.id
+      ) {
+        const perms = ch.permissionsFor(botUser)
+        if (perms && !perms.has(PermissionFlagsBits.ManageThreads)) {
+          throw new Error(
+            'Missing Permissions — check that the bot has Manage Threads permission in this channel',
+          )
+        }
+      }
+    }
+
     const sentMessageIds: string[] = []
-    if (finalMessage && (!alreadyArchived || !ch.locked)) {
+    if (willSendFinalMessage) {
       const access = this.accessStore.load()
       const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
       const mode = access.chunkMode ?? 'newline'
