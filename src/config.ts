@@ -59,6 +59,9 @@ export interface AccessConfig {
   chunkMode?: 'length' | 'newline'
 }
 
+export type DashboardMode = 'auto' | 'on' | 'off'
+export type SubagentThreadMode = 'auto' | 'off'
+
 export interface RuntimeConfig {
   token: string
   agyBin: string
@@ -73,6 +76,10 @@ export interface RuntimeConfig {
   subagentsEnabled: boolean
   maxSubagents: number
   subagentTimeoutMs: number
+  subagentStallTimeoutMs: number
+  subagentThreads: SubagentThreadMode
+  discordLiveStatus: boolean
+  dashboardMode: DashboardMode
   idleTimeoutMs: number
   staticMode: boolean
   autoDownloadAttachments: boolean
@@ -192,11 +199,17 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
   const maxSubagents =
     Number.isFinite(maxSubagentsRaw) && maxSubagentsRaw >= 1 ? Math.floor(maxSubagentsRaw) : 4
 
-  const subagentTimeoutRaw = Number(process.env.AGY_SUBAGENT_TIMEOUT_MS ?? 15 * 60 * 1000)
+  const subagentTimeoutRaw = Number(process.env.AGY_SUBAGENT_TIMEOUT_MS ?? 0)
   const subagentTimeoutMs =
-    Number.isFinite(subagentTimeoutRaw) && subagentTimeoutRaw >= 0
-      ? subagentTimeoutRaw
-      : 15 * 60 * 1000
+    Number.isFinite(subagentTimeoutRaw) && subagentTimeoutRaw >= 0 ? subagentTimeoutRaw : 0
+
+  const subagentStallTimeoutRaw = Number(
+    process.env.AGY_SUBAGENT_STALL_TIMEOUT_MS ?? 10 * 60 * 1000,
+  )
+  const subagentStallTimeoutMs =
+    Number.isFinite(subagentStallTimeoutRaw) && subagentStallTimeoutRaw >= 0
+      ? subagentStallTimeoutRaw
+      : 10 * 60 * 1000
 
   const cwdEnv = process.env.AGY_CWD?.trim()
   const defaultCwd = cwdEnv
@@ -207,6 +220,20 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
 
   const subagentsEnabled =
     process.env.AGY_SUBAGENTS !== 'false' && process.env.AGY_SUBAGENTS !== '0'
+  const rawThreads = (process.env.AGY_SUBAGENT_THREADS ?? 'auto').trim().toLowerCase()
+  const subagentThreads: SubagentThreadMode =
+    rawThreads === 'off' || rawThreads === 'false' || rawThreads === '0' || rawThreads === 'never'
+      ? 'off'
+      : 'auto'
+  const discordLiveStatus =
+    process.env.AGY_DISCORD_LIVE_STATUS !== 'false' && process.env.AGY_DISCORD_LIVE_STATUS !== '0'
+  const rawDashboard = (process.env.AGY_DASHBOARD ?? 'auto').trim().toLowerCase()
+  const dashboardMode: DashboardMode =
+    rawDashboard === 'off' || rawDashboard === 'false' || rawDashboard === '0'
+      ? 'off'
+      : rawDashboard === 'on' || rawDashboard === 'true' || rawDashboard === '1'
+        ? 'on'
+        : 'auto'
   const baseModel = process.env.AGY_MODEL?.trim() || undefined
   const baseEffort = process.env.AGY_EFFORT?.trim() || undefined
 
@@ -230,6 +257,10 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     subagentsEnabled,
     maxSubagents,
     subagentTimeoutMs,
+    subagentStallTimeoutMs,
+    subagentThreads,
+    discordLiveStatus,
+    dashboardMode,
     idleTimeoutMs,
     staticMode: process.env.DISCORD_ACCESS_MODE === 'static',
     autoDownloadAttachments: process.env.DISCORD_AUTO_DOWNLOAD_ATTACHMENTS === 'true',

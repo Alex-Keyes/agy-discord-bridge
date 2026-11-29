@@ -12,6 +12,12 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { join, resolve } from 'path'
 import { AgySessionManager } from './agy-session.ts'
+import {
+  AUTH_RELOGIN_HINT,
+  type AgyAuthRequiredError,
+  AuthAlertTracker,
+  isAuthRequiredError,
+} from './auth-guard.ts'
 import { chunkText } from './chunk.ts'
 import {
   type AccessConfig,
@@ -26,6 +32,7 @@ import {
   pruneExpiredPending,
   safeAttachmentName,
 } from './config.ts'
+import { DiscordSubagentStatusBoard } from './discord-status.ts'
 import { DiscordToolbox } from './discord-tools.ts'
 import { startDiscordMcpServer } from './mcp-server.ts'
 import {
@@ -34,6 +41,7 @@ import {
   shouldSuppressFallbackReply,
 } from './response-policy.ts'
 import { SubagentManager, formatCompletedUpdatesBlock } from './subagent-manager.ts'
+import { TerminalDashboard } from './terminal-dashboard.ts'
 
 const stateDir = getStateDir()
 const runtime = loadRuntimeConfig(stateDir)
@@ -51,9 +59,58 @@ const client = new Client({
 })
 
 const channelLabels = new Map<string, string>()
+const authAlerts = new AuthAlertTracker()
 
 let sessions: AgySessionManager
 let subagents: SubagentManager
+let discordStatusBoard: DiscordSubagentStatusBoard
+let dashboard: TerminalDashboard | null = null
+let connectedBotTag = ''
+
+const useDashboard =
+  runtime.streamLog &&
+  (runtime.dashboardMode === 'on' ||
+    (runtime.dashboardMode === 'auto' && Boolean(process.stdout.isTTY)))
+
+function notifyAuthRecovered(): void {
+  if (authAlerts.markRecovered()) {
+    console.log('[bridge] Antigravity CLI authentication recovered.')
+    dashboard?.requestRender()
+  }
+}
+
+function notifyAuthRequired(sourceChatId: string, _err: AgyAuthRequiredError): void {
+  const label = channelLabels.get(sourceChatId) ?? sourceChatId
+  console.error(`[bridge] AUTH EXPIRED (detected in ${label}): ${AUTH_RELOGIN_HINT}`)
+  dashboard?.requestRender()
+  if (!authAlerts.recordFailure()) return
+
+  const access = accessStore.load()
+  const sourceChannel = client.channels.cache.get(sourceChatId)
+  const sourceDmRecipientId =
+    sourceChannel?.type === ChannelType.DM ? sourceChannel.recipientId : null
+
+  const alertText =
+    `⚠️ **Antigravity CLI authentication expired** (detected while handling ${label}).\n` +
+    AUTH_RELOGIN_HINT
+
+  for (const userId of access.allowFrom) {
+    // Avoid sending a duplicate DM when the triggering message is already in that owner's DM.
+    if (sourceDmRecipientId && sourceDmRecipientId === userId) continue
+    void (async () => {
+      try {
+        const user = await client.users.fetch(userId)
+        const dm = await user.createDM()
+        const sent = await dm.send(alertText)
+        if (sent?.id) toolbox.noteSent(sent.id)
+      } catch (dmErr) {
+        process.stderr.write(
+          `[bridge] failed to DM owner ${userId} about auth expiry: ${dmErr}\n`,
+        )
+      }
+    })()
+  }
+}
 
 const toolbox = new DiscordToolbox(
   client,
@@ -65,15 +122,52 @@ const toolbox = new DiscordToolbox(
       sessions?.markReplied(targetChatId, parentChannelId)
     }
   },
+  {
+    subagentThreadMode: runtime.subagentThreads,
+  },
 )
 
 const mcpBridge = startDiscordMcpServer(toolbox, {
   enableSubagents: runtime.subagentsEnabled,
 })
 
+if (useDashboard) {
+  dashboard = new TerminalDashboard({
+    getSnapshot: () => {
+      const summary = subagents
+        ? subagents.getSummary()
+        : { running: [], queued: [], recent: [], maxConcurrent: runtime.maxSubagents }
+      return {
+        meta: {
+          botTag: connectedBotTag,
+          cwd: runtime.defaultCwd,
+          permissionMode: runtime.permissionMode,
+          mcpUrl: mcpBridge.url,
+          channelCount: Object.keys(accessStore.load().groups).length,
+          subagentsEnabled: runtime.subagentsEnabled,
+          coordinatorEffort: runtime.coordinatorEffort,
+          subagentEffort: runtime.subagentEffort,
+          authExpired: authAlerts.isExpired,
+        },
+        coordinators: sessions ? sessions.getAllStatuses() : [],
+        running: summary.running,
+        queued: summary.queued,
+        recent: summary.recent,
+        maxConcurrent: summary.maxConcurrent,
+      }
+    },
+    onCancelSubagent: id => subagents.cancel(id),
+    onQuit: () => shutdown('SIGINT'),
+  })
+}
+
 sessions = new AgySessionManager(runtime, {
   stateDir,
   extraAddDirs: [mcpBridge.runtimeDir],
+  onAuthRequired: notifyAuthRequired,
+  onAuthRecovered: notifyAuthRecovered,
+  onStateChange: () => dashboard?.requestRender(),
+  createLogWriter: dashboard ? () => dashboard!.createCoordinatorLogWriter() : undefined,
 })
 
 async function sendTextToChannel(
@@ -148,6 +242,44 @@ subagents = new SubagentManager({
     await sendTextToChannel(chatId, text, accessStore.load(), replyTo)
   },
   startTyping: chatId => startChannelTyping(chatId),
+  onAuthRequired: notifyAuthRequired,
+  onAuthRecovered: notifyAuthRecovered,
+  onStateChange: chatId => {
+    dashboard?.requestRender()
+    discordStatusBoard?.notifyChange(chatId)
+  },
+  onWorkerCompleted: record => {
+    if (record.threadId && record.conversationId) {
+      sessions.seedConversation(record.threadId, {
+        conversationId: record.conversationId,
+        cwd: record.cwd,
+        permissionMode: record.permissionMode,
+        updatedAt: new Date().toISOString(),
+      })
+    }
+  },
+  createLogWriter: dashboard ? record => dashboard!.createSubagentLogWriter(record.id) : undefined,
+})
+
+discordStatusBoard = new DiscordSubagentStatusBoard({
+  enabled: runtime.subagentsEnabled && runtime.discordLiveStatus,
+  subagents,
+  sendStatusMessage: async (chatId, content) => {
+    const ch = await toolbox.fetchAllowedChannel(chatId)
+    if (!isSendable(ch)) return null
+    const sent = await ch.send({ content, allowedMentions: { parse: [] } })
+    if (sent?.id) {
+      toolbox.noteSent(sent.id)
+      return sent.id
+    }
+    return null
+  },
+  editStatusMessage: async (chatId, messageId, content) => {
+    const ch = await toolbox.fetchAllowedChannel(chatId)
+    const existing = await ch.messages.fetch(messageId)
+    await existing.edit({ content, allowedMentions: { parse: [] } })
+    return true
+  },
 })
 
 toolbox.setSubagentHandler(runtime.subagentsEnabled ? subagents : null)
@@ -450,7 +582,9 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
     const saChat = subagents.getSummary(chatId)
     const activeLines = saChat.running.map(r => {
       const elapsed = r.startedAt ? Math.max(0, Math.round((Date.now() - r.startedAt) / 1000)) : 0
-      return `  - \`${r.id}\` (${r.role}, ${elapsed}s)`
+      const thread = r.threadId ? ` → <#${r.threadId}>` : ''
+      const activity = r.currentActivity ? ` — \`${r.currentActivity.slice(0, 60)}\`` : ''
+      return `  - \`${r.id}\` **${r.role}** (${elapsed}s, ${r.toolCount} tools)${thread}${activity}`
     })
     const sent = await msg.reply(
       [
@@ -461,6 +595,9 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
         `- **Queued turns**: ${st.queued}`,
         `- **Subagents**: ${runtime.subagentsEnabled ? `${saAll.running.length}/${saAll.maxConcurrent} running (${saChat.running.length} in this chat, ${saAll.queued.length} queued)` : 'disabled'}`,
         ...activeLines,
+        authAlerts.isExpired
+          ? `- **Auth**: ⚠️ expired — run \`agy\` interactively on the host to sign back in`
+          : null,
         st.uptimeSeconds !== undefined ? `- **Process uptime**: ${st.uptimeSeconds}s` : null,
       ]
         .filter(Boolean)
@@ -562,19 +699,24 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
 client.once('clientReady', readyClient => {
   const access = accessStore.load()
   const groupCount = Object.keys(access.groups).length
-  console.log(`[bridge] Logged in as ${readyClient.user.tag} (${readyClient.user.id})`)
-  const streamMode = runtime.streamLog
-    ? runtime.showThinking
-      ? 'live+thinking'
-      : 'live'
-    : 'off'
+  connectedBotTag = `${readyClient.user.tag} (${readyClient.user.id})`
+  dashboard?.start()
+  console.log(`[bridge] Logged in as ${connectedBotTag}`)
+  const streamMode = dashboard?.isActive
+    ? 'dashboard'
+    : runtime.streamLog
+      ? runtime.showThinking
+        ? 'live+thinking'
+        : 'live'
+      : 'off'
   const subagentMode = runtime.subagentsEnabled
-    ? `on (max ${runtime.maxSubagents}, coord=${runtime.coordinatorEffort ?? 'default'}, worker=${runtime.subagentEffort ?? 'default'})`
+    ? `on (max ${runtime.maxSubagents}, coord=${runtime.coordinatorEffort ?? 'default'}, worker=${runtime.subagentEffort ?? 'default'}, threads=${runtime.subagentThreads}, liveStatus=${runtime.discordLiveStatus})`
     : 'off'
   console.log(
     `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
   )
   console.log(`[bridge] Discord MCP server listening on ${mcpBridge.url}`)
+  dashboard?.requestRender()
 })
 
 client.on('error', err => {
@@ -692,12 +834,21 @@ async function handleInbound(msg: Message): Promise<void> {
     const errMsg = err instanceof Error ? err.message : String(err)
     console.error(`[bridge] Error handling message ${msg.id}:`, errMsg)
     if (!isDynamicAmbient) {
-      await msg.react('❌').catch(() => {})
-      await sendFallbackReply(
-        msg,
-        `Error from Antigravity:\n\`\`\`\n${errMsg.slice(0, 1500)}\n\`\`\``,
-        access,
-      ).catch(() => {})
+      if (isAuthRequiredError(err)) {
+        await msg.react('🔐').catch(() => {})
+        await sendFallbackReply(
+          msg,
+          `⚠️ **Antigravity CLI authentication expired.** ${AUTH_RELOGIN_HINT}`,
+          access,
+        ).catch(() => {})
+      } else {
+        await msg.react('❌').catch(() => {})
+        await sendFallbackReply(
+          msg,
+          `Error from Antigravity:\n\`\`\`\n${errMsg.slice(0, 1500)}\n\`\`\``,
+          access,
+        ).catch(() => {})
+      }
     }
   } finally {
     if (typingTimer) clearInterval(typingTimer)
@@ -708,7 +859,9 @@ let shuttingDown = false
 function shutdown(signal: string): void {
   if (shuttingDown) return
   shuttingDown = true
+  dashboard?.stop()
   console.log(`[bridge] Received ${signal}, shutting down...`)
+  discordStatusBoard.dispose()
   subagents.disposeAll()
   sessions.disposeAll()
   mcpBridge.close()
@@ -716,6 +869,7 @@ function shutdown(signal: string): void {
   void Promise.resolve(client.destroy()).finally(() => process.exit(0))
 }
 
+process.on('exit', () => dashboard?.stop())
 process.on('SIGINT', () => shutdown('SIGINT'))
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('unhandledRejection', err => {

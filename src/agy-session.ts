@@ -1,5 +1,11 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import {
+  AgyAuthRequiredError,
+  isAuthErrorText,
+  isAuthPromptStderrLine,
+  isAuthRequiredError,
+} from './auth-guard.ts'
+import {
   ensureStateDir,
   getStateDir,
   getStatePaths,
@@ -11,9 +17,25 @@ import {
   type AgyUsage,
   TerminalStreamLogger,
   type TurnDisplayMeta,
+  formatToolSummary,
 } from './stream-logger.ts'
 
 export type { TurnDisplayMeta } from './stream-logger.ts'
+
+export interface ChatSessionStatus {
+  chatId: string
+  channelLabel?: string
+  cwd: string
+  permissionMode: PermissionMode
+  conversationId?: string
+  running: boolean
+  busy: boolean
+  queued: number
+  currentActivity?: string
+  lastPreview?: string
+  activeTurnStartedAt?: number
+  uptimeSeconds?: number
+}
 
 export interface SavedSession {
   conversationId: string
@@ -95,6 +117,10 @@ class ChatSession {
   private readonly runtime: RuntimeConfig
   private readonly extraAddDirs: string[]
   private readonly onPersist: (session: SavedSession) => void
+  private readonly onAuthRequired?: (chatId: string, err: AgyAuthRequiredError) => void
+  private readonly onAuthRecovered?: () => void
+  private readonly onStateChange?: () => void
+  private readonly spawnProcess?: (cmd: string[], cwd: string) => Bun.Subprocess<'pipe', 'pipe', 'pipe'>
   private readonly streamLogger: TerminalStreamLogger
 
   private proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | null = null
@@ -103,6 +129,10 @@ class ChatSession {
   private stderrLines: string[] = []
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private startedAt: number | null = null
+  private channelLabel?: string
+  private currentActivity?: string
+  private lastPreview?: string
+  private activeTurnStartedAt?: number
 
   constructor(
     chatId: string,
@@ -110,6 +140,13 @@ class ChatSession {
     extraAddDirs: string[],
     saved: SavedSession | undefined,
     onPersist: (session: SavedSession) => void,
+    hooks?: {
+      onAuthRequired?: (chatId: string, err: AgyAuthRequiredError) => void
+      onAuthRecovered?: () => void
+      onStateChange?: () => void
+      writeLog?: (chunk: string) => void
+      spawnProcess?: (cmd: string[], cwd: string) => Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+    },
   ) {
     this.chatId = chatId
     this.runtime = runtime
@@ -118,33 +155,33 @@ class ChatSession {
     this.permissionMode = saved?.permissionMode ?? runtime.permissionMode
     this.conversationId = saved?.conversationId
     this.onPersist = onPersist
+    this.onAuthRequired = hooks?.onAuthRequired
+    this.onAuthRecovered = hooks?.onAuthRecovered
+    this.onStateChange = hooks?.onStateChange
+    this.spawnProcess = hooks?.spawnProcess
     this.streamLogger = new TerminalStreamLogger({
       enabled: runtime.streamLog,
       showThinking: runtime.showThinking,
+      ...(hooks?.writeLog ? { write: hooks.writeLog, color: true } : {}),
     })
     if (this.conversationId) {
       this.streamLogger.attachConversation(this.conversationId, true)
     }
   }
 
-  getStatus(): {
-    chatId: string
-    cwd: string
-    permissionMode: PermissionMode
-    conversationId?: string
-    running: boolean
-    busy: boolean
-    queued: number
-    uptimeSeconds?: number
-  } {
+  getStatus(): ChatSessionStatus {
     return {
       chatId: this.chatId,
+      channelLabel: this.channelLabel,
       cwd: this.cwd,
       permissionMode: this.permissionMode,
       conversationId: this.conversationId,
       running: this.proc !== null,
       busy: this.activeTurn !== null,
       queued: this.queue.length,
+      currentActivity: this.currentActivity,
+      lastPreview: this.lastPreview,
+      activeTurnStartedAt: this.activeTurnStartedAt,
       uptimeSeconds: this.startedAt ? Math.floor((Date.now() - this.startedAt) / 1000) : undefined,
     }
   }
@@ -163,7 +200,12 @@ class ChatSession {
     try {
       return await this.enqueueTurn(prompt, displayMeta)
     } catch (err) {
-      if (this.conversationId && err instanceof Error && err.message.includes('exited unexpectedly')) {
+      if (
+        this.conversationId &&
+        err instanceof Error &&
+        !isAuthRequiredError(err) &&
+        err.message.includes('exited unexpectedly')
+      ) {
         console.warn(`[agy:${this.chatId}] Resume failed for ${this.conversationId}; retrying fresh session`)
         this.conversationId = undefined
         this.streamLogger.resetConversation()
@@ -268,13 +310,16 @@ class ChatSession {
     this.stderrLines = []
     this.startedAt = Date.now()
 
-    const proc = Bun.spawn([this.runtime.agyBin, ...args], {
-      cwd: this.cwd,
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: process.env,
-    })
+    const cmd = [this.runtime.agyBin, ...args]
+    const proc = this.spawnProcess
+      ? this.spawnProcess(cmd, this.cwd)
+      : Bun.spawn(cmd, {
+          cwd: this.cwd,
+          stdin: 'pipe',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: process.env,
+        })
 
     this.proc = proc
     void this.readStdout(proc)
@@ -290,6 +335,15 @@ class ChatSession {
     this.clearIdleTimer()
     const turn = this.queue.shift()!
     this.activeTurn = turn
+    this.activeTurnStartedAt = Date.now()
+    if (turn.displayMeta?.channelLabel) {
+      this.channelLabel = turn.displayMeta.channelLabel
+    }
+    if (turn.displayMeta?.preview) {
+      this.lastPreview = turn.displayMeta.preview
+    }
+    this.currentActivity = 'thinking'
+    this.onStateChange?.()
 
     try {
       const proc = this.ensureProcess()
@@ -303,6 +357,9 @@ class ChatSession {
       proc.stdin.flush()
     } catch (err) {
       this.activeTurn = null
+      this.activeTurnStartedAt = undefined
+      this.currentActivity = undefined
+      this.onStateChange?.()
       turn.reject(err instanceof Error ? err : new Error(String(err)))
       this.pumpQueue()
     }
@@ -355,6 +412,10 @@ class ChatSession {
             this.stderrLines.push(line)
             if (this.stderrLines.length > 30) this.stderrLines.shift()
             console.error(`[agy:${this.chatId}:stderr] ${line}`)
+            if (this.proc === proc && isAuthPromptStderrLine(line)) {
+              this.failAuth(line)
+              return
+            }
           }
           idx = buffer.indexOf('\n')
         }
@@ -375,12 +436,26 @@ class ChatSession {
     this.clearIdleTimer()
 
     const tail = this.stderrLines.slice(-5).join('\n')
-    const msg = `agy exited unexpectedly (code ${exitCode})${tail ? `:\n${tail}` : ''}`
+    const isAuthFailure = isAuthErrorText(tail)
+    const err = isAuthFailure
+      ? new AgyAuthRequiredError(tail)
+      : new Error(`agy exited unexpectedly (code ${exitCode})${tail ? `:\n${tail}` : ''}`)
+
+    if (isAuthFailure) {
+      this.onAuthRequired?.(this.chatId, err as AgyAuthRequiredError)
+    }
 
     if (this.activeTurn) {
       const failed = this.activeTurn
       this.activeTurn = null
-      failed.reject(new Error(msg))
+      failed.reject(err)
+    }
+
+    if (isAuthFailure) {
+      while (this.queue.length > 0) {
+        this.queue.shift()!.reject(err)
+      }
+      return
     }
 
     if (this.queue.length > 0) {
@@ -399,6 +474,7 @@ class ChatSession {
 
     if (evt.event === 'init') {
       const init = evt as AgyInitEvent
+      this.onAuthRecovered?.()
       if (init.conversation_id) {
         this.recordConversationId(init.conversation_id)
         this.streamLogger.attachConversation(init.conversation_id, false)
@@ -413,6 +489,7 @@ class ChatSession {
       }
       if (update) {
         this.streamLogger.onStepUpdate(update)
+        this.updateActivityFromStep(update)
       }
       if (
         this.activeTurn &&
@@ -432,14 +509,27 @@ class ChatSession {
 
       const turn = this.activeTurn
       this.activeTurn = null
+      this.activeTurnStartedAt = undefined
+      this.currentActivity = undefined
+      this.onStateChange?.()
 
       if (turn) {
         const status = res?.status ?? 'UNKNOWN'
         const text = (res?.response ?? turn.textBuffer ?? '').trim()
 
         if (status !== 'SUCCESS' && !text && !turn.repliedViaTool) {
-          turn.reject(new Error(res?.error || `agy returned status ${status}`))
+          const rawErr = res?.error || `agy returned status ${status}`
+          if (isAuthErrorText(rawErr)) {
+            const authErr = new AgyAuthRequiredError(rawErr)
+            this.onAuthRequired?.(this.chatId, authErr)
+            turn.reject(authErr)
+          } else {
+            turn.reject(new Error(rawErr))
+          }
         } else {
+          if (status === 'SUCCESS') {
+            this.onAuthRecovered?.()
+          }
           const finalText =
             res?.error && status !== 'SUCCESS'
               ? `${text}\n\n_(status: ${status} — ${res.error})_`
@@ -463,6 +553,27 @@ class ChatSession {
     }
   }
 
+  private updateActivityFromStep(update: AgyStepUpdate): void {
+    let next = this.currentActivity
+    if (update.step_type === 'tool') {
+      const name = update.tool_name || update.tool_info?.name || 'tool'
+      next =
+        update.state === 'ACTIVE'
+          ? `⚙ ${formatToolSummary(name, update.tool_info?.parameters)}`
+          : `✓ ${name}`
+    } else if (update.step_type === 'subagent') {
+      const role = update.subagent_info?.subagents?.[0]?.role || update.tool_name || 'subagent'
+      next = update.state === 'ACTIVE' ? `🤖 ${role}` : `✓ ${role}`
+    } else if (update.step_type === 'agent_response') {
+      if (update.text_delta) next = '✍ responding'
+      else if (update.thinking_delta) next = '💭 thinking'
+    }
+    if (next !== this.currentActivity) {
+      this.currentActivity = next
+      this.onStateChange?.()
+    }
+  }
+
   private recordConversationId(id: string): void {
     if (!id) return
     this.conversationId = id
@@ -474,11 +585,19 @@ class ChatSession {
     })
   }
 
-  private killProcess(reason: string): void {
+  private failAuth(detail?: string): void {
+    const err = new AgyAuthRequiredError(detail)
+    this.killProcess(err)
+    this.onAuthRequired?.(this.chatId, err)
+  }
+
+  private killProcess(reason: string | Error): void {
     this.clearIdleTimer()
     const proc = this.proc
     this.proc = null
     this.startedAt = null
+    this.activeTurnStartedAt = undefined
+    this.currentActivity = undefined
 
     if (proc) {
       try {
@@ -489,33 +608,53 @@ class ChatSession {
       } catch {}
     }
 
+    const err = reason instanceof Error ? reason : new Error(reason)
+
     if (this.activeTurn) {
       const turn = this.activeTurn
       this.activeTurn = null
-      turn.reject(new Error(reason))
+      turn.reject(err)
     }
 
     while (this.queue.length > 0) {
       const queued = this.queue.shift()!
-      queued.reject(new Error(reason))
+      queued.reject(err)
     }
+    this.onStateChange?.()
   }
+}
+
+export interface AgySessionManagerOptions {
+  stateDir?: string
+  extraAddDirs?: string[]
+  onAuthRequired?: (chatId: string, err: AgyAuthRequiredError) => void
+  onAuthRecovered?: () => void
+  onStateChange?: () => void
+  createLogWriter?: (chatId: string) => (chunk: string) => void
+  spawnProcess?: (cmd: string[], cwd: string) => Bun.Subprocess<'pipe', 'pipe', 'pipe'>
 }
 
 export class AgySessionManager {
   private readonly runtime: RuntimeConfig
   private readonly stateDir: string
   private readonly extraAddDirs: string[]
+  private readonly onAuthRequired?: (chatId: string, err: AgyAuthRequiredError) => void
+  private readonly onAuthRecovered?: () => void
+  private readonly onStateChange?: () => void
+  private readonly createLogWriter?: (chatId: string) => (chunk: string) => void
+  private readonly spawnProcess?: (cmd: string[], cwd: string) => Bun.Subprocess<'pipe', 'pipe', 'pipe'>
   private readonly store: SessionStore
   private readonly sessions = new Map<string, ChatSession>()
 
-  constructor(
-    runtime: RuntimeConfig,
-    options?: { stateDir?: string; extraAddDirs?: string[] },
-  ) {
+  constructor(runtime: RuntimeConfig, options?: AgySessionManagerOptions) {
     this.runtime = runtime
     this.stateDir = options?.stateDir ?? getStateDir()
     this.extraAddDirs = options?.extraAddDirs ?? []
+    this.onAuthRequired = options?.onAuthRequired
+    this.onAuthRecovered = options?.onAuthRecovered
+    this.onStateChange = options?.onStateChange
+    this.createLogWriter = options?.createLogWriter
+    this.spawnProcess = options?.spawnProcess
     this.store = loadStore(this.stateDir)
   }
 
@@ -531,10 +670,33 @@ export class AgySessionManager {
           this.store[chatId] = saved
           saveStore(this.store, this.stateDir)
         },
+        {
+          onAuthRequired: this.onAuthRequired,
+          onAuthRecovered: this.onAuthRecovered,
+          onStateChange: this.onStateChange,
+          writeLog: this.createLogWriter ? this.createLogWriter(chatId) : undefined,
+          spawnProcess: this.spawnProcess,
+        },
       )
       this.sessions.set(chatId, session)
     }
     return session
+  }
+
+  getAllStatuses(): ChatSessionStatus[] {
+    return [...this.sessions.values()].map(s => s.getStatus())
+  }
+
+  /**
+   * Seeds a saved conversation ID for a chat/thread (e.g. when a background
+   * subagent finishes in a dedicated Discord thread so user follow-ups in that
+   * thread seamlessly resume the worker's exact agy conversation).
+   */
+  seedConversation(chatId: string, saved: SavedSession): void {
+    if (!chatId || !saved.conversationId) return
+    if (this.sessions.has(chatId)) return
+    this.store[chatId] = saved
+    saveStore(this.store, this.stateDir)
   }
 
   markReplied(chatId: string, parentChannelId?: string | null): void {

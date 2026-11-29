@@ -29,7 +29,11 @@ function makeRuntime(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     permissionMode: 'always-proceed',
     subagentsEnabled: true,
     maxSubagents: 2,
-    subagentTimeoutMs: 5000,
+    subagentTimeoutMs: 0,
+    subagentStallTimeoutMs: 5000,
+    subagentThreads: 'auto',
+    discordLiveStatus: true,
+    dashboardMode: 'off',
     idleTimeoutMs: 60_000,
     staticMode: false,
     autoDownloadAttachments: false,
@@ -46,6 +50,8 @@ function makeRuntime(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
 function createMockSpawner(
   behavior: (args: string[], cwd: string) => {
     delayMs?: number
+    pulses?: number
+    pulseIntervalMs?: number
     response?: string
     status?: string
     error?: string
@@ -69,6 +75,15 @@ function createMockSpawner(
         process.exit(cfg.exitCode);
       }
       console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-worker' }));
+      if (cfg.pulses && cfg.pulseIntervalMs) {
+        for (let i = 1; i <= cfg.pulses; i++) {
+          await Bun.sleep(cfg.pulseIntervalMs);
+          console.log(JSON.stringify({
+            event: 'step_update',
+            step_update: { step_index: i, step_type: 'tool_call', state: 'DONE', tool_name: 'run_command' }
+          }));
+        }
+      }
       if (cfg.response) {
         console.log(JSON.stringify({
           event: 'step_update',
@@ -226,11 +241,11 @@ describe('SubagentManager', () => {
     expect(delivered).toEqual(['ok-2'])
   })
 
-  test('enforces subagent timeout and delivers error notification', async () => {
+  test('enforces optional hard wall-clock timeout when configured', async () => {
     const errors: string[] = []
 
     const mgr = new SubagentManager({
-      runtime: makeRuntime({ maxSubagents: 1, subagentTimeoutMs: 120 }),
+      runtime: makeRuntime({ maxSubagents: 1, subagentTimeoutMs: 120, subagentStallTimeoutMs: 0 }),
       createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
       getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
       deliverText: async () => {},
@@ -245,5 +260,135 @@ describe('SubagentManager', () => {
 
     expect(errors).toHaveLength(1)
     expect(errors[0]).toContain('timed out')
+  })
+
+  test('enforces stall timeout when worker produces no output', async () => {
+    const errors: string[] = []
+
+    const mgr = new SubagentManager({
+      runtime: makeRuntime({ maxSubagents: 1, subagentTimeoutMs: 0, subagentStallTimeoutMs: 120 }),
+      createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+      getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
+      deliverText: async () => {},
+      deliverError: async (_chatId, text) => {
+        errors.push(text)
+      },
+      spawnProcess: createMockSpawner(() => ({ hang: true })),
+    })
+
+    mgr.spawn({ chatId: 'c1', task: 'wedged task', role: 'Wedged Worker' })
+    await mgr.waitForIdle()
+
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('stalled (no activity for 120ms)')
+  })
+
+  test('resets stall timeout on stdout activity so long active workers complete', async () => {
+    const delivered: string[] = []
+    const errors: string[] = []
+
+    const mgr = new SubagentManager({
+      runtime: makeRuntime({ maxSubagents: 1, subagentTimeoutMs: 0, subagentStallTimeoutMs: 160 }),
+      createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+      getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
+      deliverText: async (_chatId, text) => {
+        delivered.push(text)
+      },
+      deliverError: async (_chatId, text) => {
+        errors.push(text)
+      },
+      // 4 pulses * 70ms = 280ms total (> 160ms stall timeout), but each gap < 160ms
+      spawnProcess: createMockSpawner(() => ({
+        pulses: 4,
+        pulseIntervalMs: 70,
+        response: 'finished long active task',
+      })),
+    })
+
+    mgr.spawn({ chatId: 'c1', task: 'long active task', role: 'Active Worker' })
+    await mgr.waitForIdle()
+
+    expect(errors).toEqual([])
+    expect(delivered).toEqual(['finished long active task'])
+  })
+
+  test('routes threaded subagents to threadId, tracks live tool activity, and fires onWorkerCompleted', async () => {
+    const delivered: Array<{ chatId: string; text: string; replyTo?: string }> = []
+    const completedRecords: Array<{ id: string; threadId?: string; conversationId?: string; toolCount: number }> = []
+    let stateChanges = 0
+
+    const mgr = new SubagentManager({
+      runtime: makeRuntime({ maxSubagents: 2 }),
+      createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+      getChatDefaults: () => ({
+        cwd: process.cwd(),
+        permissionMode: 'always-proceed',
+        channelLabel: '#general-dev',
+      }),
+      deliverText: async (chatId, text, replyTo) => {
+        delivered.push({ chatId, text, replyTo })
+      },
+      deliverError: async () => {},
+      onStateChange: () => {
+        stateChanges++
+      },
+      onWorkerCompleted: rec => {
+        completedRecords.push({
+          id: rec.id,
+          threadId: rec.threadId,
+          conversationId: rec.conversationId,
+          toolCount: rec.toolCount,
+        })
+      },
+      spawnProcess: (_cmd, cwd) => {
+        const script = `
+          const reader = Bun.stdin.stream().getReader();
+          await reader.read();
+          console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-thread-1' }));
+          console.log(JSON.stringify({
+            event: 'step_update',
+            step_update: { step_index: 1, step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'bun test' } } }
+          }));
+          console.log(JSON.stringify({
+            event: 'step_update',
+            step_update: { step_index: 1, step_type: 'tool', state: 'DONE', tool_name: 'run_command' }
+          }));
+          console.log(JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-thread-1', status: 'SUCCESS', response: 'posted in thread', duration_seconds: 0.2 }
+          }));
+          process.exit(0);
+        `
+        return Bun.spawn([process.execPath, '-e', script], {
+          cwd,
+          stdin: 'pipe',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+      },
+    })
+
+    const res = mgr.spawn({
+      chatId: 'parent-chan',
+      task: 'investigate bug',
+      role: 'Bug Fixer',
+      replyTo: 'msg-1',
+      threadId: 'thread-999',
+    })
+    expect(res.threadId).toBe('thread-999')
+
+    await mgr.waitForIdle()
+
+    // Delivery goes directly to the thread (without redundant replyTo)
+    expect(delivered).toEqual([{ chatId: 'thread-999', text: 'posted in thread', replyTo: undefined }])
+    // Parent channel coordinator still receives <subagent_updates>
+    const updates = mgr.drainCompletedUpdates('parent-chan')
+    expect(updates).toHaveLength(1)
+    expect(updates[0]!.role).toBe('Bug Fixer')
+
+    expect(completedRecords).toEqual([
+      { id: res.id, threadId: 'thread-999', conversationId: 'conv-thread-1', toolCount: 1 },
+    ])
+    expect(stateChanges).toBeGreaterThanOrEqual(3)
   })
 })

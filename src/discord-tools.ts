@@ -30,6 +30,7 @@ export interface SubagentSpawnRequest {
   task: string
   role?: string
   replyTo?: string
+  threadId?: string
   model?: string
   effort?: string
   cwd?: string
@@ -40,6 +41,7 @@ export interface SubagentSpawnResult {
   role: string
   status: 'running' | 'queued'
   queuePosition?: number
+  threadId?: string
 }
 
 export interface SubagentToolHandler {
@@ -211,6 +213,11 @@ export const SUBAGENT_TOOL_DEFINITIONS: DiscordToolDefinition[] = [
           type: 'string',
           description: 'Optional working directory override (defaults to this channel session CWD).',
         },
+        thread: {
+          type: 'boolean',
+          description:
+            'Whether to create a dedicated Discord thread for this subagent in guild channels (defaults to bridge AGY_SUBAGENT_THREADS setting).',
+        },
       },
       required: ['chat_id', 'task'],
     },
@@ -256,6 +263,7 @@ export class DiscordToolbox {
     parentChannelId: string | null | undefined,
     caller: ToolCaller,
   ) => void
+  private readonly subagentThreadMode: 'auto' | 'off'
   private subagentHandler: SubagentToolHandler | null = null
 
   constructor(
@@ -266,10 +274,14 @@ export class DiscordToolbox {
       parentChannelId: string | null | undefined,
       caller: ToolCaller,
     ) => void,
+    options?: {
+      subagentThreadMode?: 'auto' | 'off'
+    },
   ) {
     this.client = client
     this.accessStore = accessStore
     this.onReplySent = onReplySent
+    this.subagentThreadMode = options?.subagentThreadMode ?? 'off'
   }
 
   setSubagentHandler(handler: SubagentToolHandler | null): void {
@@ -390,6 +402,43 @@ export class DiscordToolbox {
     }
   }
 
+  private async maybeCreateSubagentThread(
+    ch: TextBasedChannel,
+    role: string,
+    replyTo?: string,
+    requested?: boolean,
+  ): Promise<string | undefined> {
+    const shouldThread =
+      typeof requested === 'boolean' ? requested : this.subagentThreadMode === 'auto'
+    if (!shouldThread) return undefined
+    if (ch.isThread()) return undefined
+    if (ch.type !== ChannelType.GuildText && ch.type !== ChannelType.GuildAnnouncement) {
+      return undefined
+    }
+
+    const threadName = `🤖 ${role}`.slice(0, 100)
+    try {
+      const thread = await ch.threads.create({
+        name: threadName,
+        ...(replyTo ? { startMessage: replyTo } : {}),
+      })
+      return thread.id
+    } catch (err) {
+      const code = (err as { code?: unknown }).code
+      // Error 160004: the trigger message already has a thread (e.g. parallel fan-out of 2+ workers).
+      // Fall back to a standalone public thread so every parallel worker gets its own clean thread.
+      if (code === 160004 && replyTo) {
+        try {
+          const standalone = await ch.threads.create({ name: threadName })
+          return standalone.id
+        } catch {
+          return undefined
+        }
+      }
+      return undefined
+    }
+  }
+
   private async toolSpawnSubagent(args: Record<string, unknown>) {
     const chat_id = String(args.chat_id ?? '').trim()
     const task = String(args.task ?? '').trim()
@@ -397,18 +446,29 @@ export class DiscordToolbox {
     if (!task) throw new Error('task is required')
 
     // Enforce the same outbound allowlist gate as reply/react.
-    await this.fetchAllowedChannel(chat_id)
+    const ch = await this.fetchAllowedChannel(chat_id)
 
     const effort = args.effort ? String(args.effort).trim() : undefined
     if (effort && !VALID_EFFORTS.has(effort)) {
       throw new Error(`invalid effort "${effort}" (expected one of: low, medium, high, xhigh, max)`)
     }
 
+    const role = args.role ? String(args.role).trim() : undefined
+    const replyTo = args.reply_to ? String(args.reply_to).trim() : undefined
+    const requestedThread = typeof args.thread === 'boolean' ? args.thread : undefined
+    const threadId = await this.maybeCreateSubagentThread(
+      ch,
+      role || 'Worker',
+      replyTo,
+      requestedThread,
+    )
+
     const res = this.subagentHandler!.spawn({
       chatId: chat_id,
       task,
-      role: args.role ? String(args.role).trim() : undefined,
-      replyTo: args.reply_to ? String(args.reply_to).trim() : undefined,
+      role,
+      replyTo,
+      threadId,
       model: args.model ? String(args.model).trim() : undefined,
       effort,
       cwd: args.cwd ? String(args.cwd).trim() : undefined,
@@ -418,11 +478,14 @@ export class DiscordToolbox {
       res.status === 'queued'
         ? `queued (position ${res.queuePosition ?? 1})`
         : 'running'
+    const destNote = res.threadId
+      ? `thread <#${res.threadId}> (chat ${chat_id})`
+      : `chat ${chat_id}`
     return {
       content: [
         {
           type: 'text' as const,
-          text: `spawned subagent ${res.id} (role: ${res.role}, status: ${stateNote}). It will deliver its result directly to chat ${chat_id} when done.`,
+          text: `spawned subagent ${res.id} (role: ${res.role}, status: ${stateNote}${res.threadId ? `, thread_id: ${res.threadId}` : ''}). It will deliver its result directly to ${destNote} when done.`,
         },
       ],
     }

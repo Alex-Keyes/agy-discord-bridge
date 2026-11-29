@@ -2,6 +2,11 @@ import { randomBytes } from 'crypto'
 import { existsSync, rmSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { join, resolve } from 'path'
+import {
+  AgyAuthRequiredError,
+  isAuthErrorText,
+  isAuthPromptStderrLine,
+} from './auth-guard.ts'
 import type { PermissionMode, RuntimeConfig } from './config.ts'
 import type {
   SubagentSpawnRequest,
@@ -13,6 +18,7 @@ import {
   type AgyStepUpdate,
   type AgyUsage,
   TerminalStreamLogger,
+  formatToolSummary,
 } from './stream-logger.ts'
 
 export type SubagentStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
@@ -20,9 +26,13 @@ export type SubagentStatus = 'queued' | 'running' | 'completed' | 'failed' | 'ca
 export interface SubagentRecord {
   readonly id: string
   readonly chatId: string
+  readonly deliveryChatId: string
+  readonly threadId?: string
+  readonly channelLabel?: string
   readonly role: string
   readonly task: string
   readonly replyTo?: string
+  readonly deliveryReplyTo?: string
   readonly cwd: string
   readonly permissionMode: PermissionMode
   readonly model?: string
@@ -31,9 +41,12 @@ export interface SubagentRecord {
   readonly createdAt: number
   startedAt?: number
   finishedAt?: number
+  lastActivityAt?: number
   durationSeconds?: number
   conversationId?: string
   repliedViaTool: boolean
+  toolCount: number
+  currentActivity?: string
   summary?: string
   error?: string
 }
@@ -80,6 +93,7 @@ interface ActiveWorker {
   settled: boolean
   stopTyping?: () => void
   timeoutTimer?: ReturnType<typeof setTimeout>
+  stallTimer?: ReturnType<typeof setTimeout>
 }
 
 export interface SubagentManagerDeps {
@@ -93,6 +107,11 @@ export interface SubagentManagerDeps {
   deliverText(chatId: string, text: string, replyTo?: string): Promise<void>
   deliverError(chatId: string, text: string, replyTo?: string): Promise<void>
   startTyping?(chatId: string): () => void
+  onAuthRequired?(chatId: string, err: AgyAuthRequiredError): void
+  onAuthRecovered?(): void
+  onStateChange?(chatId?: string): void
+  onWorkerCompleted?(record: SubagentRecord): void
+  createLogWriter?(record: SubagentRecord): (chunk: string) => void
   spawnProcess?(cmd: string[], cwd: string): Bun.Subprocess<'pipe', 'pipe', 'pipe'>
 }
 
@@ -155,22 +174,29 @@ export function buildWorkerArgs(
 }
 
 export function buildWorkerPrompt(record: SubagentRecord): string {
+  const targetChatId = record.deliveryChatId
+  const targetReplyTo = record.deliveryReplyTo
   const attrs = [
     `subagent_id="${escapeXmlAttr(record.id)}"`,
     `role="${escapeXmlAttr(record.role)}"`,
-    `chat_id="${escapeXmlAttr(record.chatId)}"`,
+    `chat_id="${escapeXmlAttr(targetChatId)}"`,
   ]
-  if (record.replyTo) {
-    attrs.push(`reply_to="${escapeXmlAttr(record.replyTo)}"`)
+  if (record.threadId) {
+    attrs.push(`parent_chat_id="${escapeXmlAttr(record.chatId)}"`)
   }
-  const replyTarget = record.replyTo
-    ? `chat_id="${record.chatId}" (threading under reply_to="${record.replyTo}")`
-    : `chat_id="${record.chatId}"`
+  if (targetReplyTo) {
+    attrs.push(`reply_to="${escapeXmlAttr(targetReplyTo)}"`)
+  }
+  const replyTarget = record.threadId
+    ? `dedicated thread chat_id="${targetChatId}" (parent channel "${record.chatId}")`
+    : targetReplyTo
+      ? `chat_id="${targetChatId}" (threading under reply_to="${targetReplyTo}")`
+      : `chat_id="${targetChatId}"`
 
   return [
     `<subagent_task ${attrs.join(' ')}>`,
     `You are handling a delegated background task for Discord ${replyTarget}.`,
-    `Return a clear, concise Discord-ready answer as your final response (automatically posted by the bridge), or call discord.reply directly if attaching files or posting interim progress.`,
+    `Return a clear, concise Discord-ready answer as your final response (automatically posted by the bridge to chat_id="${targetChatId}"), or call discord.reply(chat_id="${targetChatId}", ...) directly if attaching files or posting interim progress.`,
     '',
     'Task:',
     record.task,
@@ -225,12 +251,19 @@ export class SubagentManager implements SubagentToolHandler {
 
     const id = `sa-${randomBytes(3).toString('hex')}`
     const role = (req.role?.trim() || 'Worker').slice(0, 60)
+    const threadId = req.threadId?.trim() || undefined
+    const deliveryChatId = threadId ?? req.chatId
+    const deliveryReplyTo = threadId ? undefined : req.replyTo
     const record: SubagentRecord = {
       id,
       chatId: req.chatId,
+      deliveryChatId,
+      threadId,
+      channelLabel: defaults.channelLabel,
       role,
       task: req.task,
       replyTo: req.replyTo,
+      deliveryReplyTo,
       cwd,
       permissionMode: defaults.permissionMode,
       model: req.model || this.deps.runtime.subagentModel || this.deps.runtime.model,
@@ -238,22 +271,26 @@ export class SubagentManager implements SubagentToolHandler {
       status: 'queued',
       createdAt: Date.now(),
       repliedViaTool: false,
+      toolCount: 0,
+      currentActivity: 'queued',
     }
 
     this.queue.push(record)
     this.pumpQueue()
+    this.deps.onStateChange?.(record.chatId)
 
     if (record.status === 'running') {
-      return { id, role, status: 'running' }
+      return { id, role, status: 'running', threadId }
     }
     const pos = this.queue.findIndex(r => r.id === id) + 1
-    return { id, role, status: 'queued', queuePosition: pos > 0 ? pos : 1 }
+    return { id, role, status: 'queued', queuePosition: pos > 0 ? pos : 1, threadId }
   }
 
   markReplied(subagentId: string): void {
     const worker = this.active.get(subagentId)
     if (worker) {
       worker.record.repliedViaTool = true
+      this.resetStallTimer(worker)
     }
   }
 
@@ -288,7 +325,11 @@ export class SubagentManager implements SubagentToolHandler {
       lines.push('', 'Running:')
       for (const r of running) {
         const elapsed = r.startedAt ? Math.max(0, Math.round((Date.now() - r.startedAt) / 1000)) : 0
-        lines.push(`- ${r.id} [${r.role}] chat=${r.chatId} (${elapsed}s): ${summarizeText(r.task, 90)}`)
+        const activity = r.currentActivity ? ` · ${r.currentActivity}` : ''
+        const thread = r.threadId ? ` thread=${r.threadId}` : ''
+        lines.push(
+          `- ${r.id} [${r.role}] chat=${r.chatId}${thread} (${elapsed}s, ${r.toolCount} tools${activity}): ${summarizeText(r.task, 80)}`,
+        )
       }
     }
 
@@ -321,8 +362,10 @@ export class SubagentManager implements SubagentToolHandler {
       if (record) {
         record.status = 'cancelled'
         record.finishedAt = Date.now()
+        record.currentActivity = undefined
         record.summary = 'Cancelled while queued'
         this.recordCompletion(record)
+        this.deps.onStateChange?.(record.chatId)
         this.notifyIdleIfNeeded()
       }
       return { cancelled: true, message: `Cancelled queued subagent ${subagentId}.` }
@@ -345,6 +388,7 @@ export class SubagentManager implements SubagentToolHandler {
         if (record) {
           record.status = 'cancelled'
           record.finishedAt = Date.now()
+          record.currentActivity = undefined
           record.summary = 'Cancelled by chat command'
           this.recordCompletion(record)
           count++
@@ -359,6 +403,9 @@ export class SubagentManager implements SubagentToolHandler {
       }
     }
 
+    if (count > 0) {
+      this.deps.onStateChange?.(chatId)
+    }
     this.notifyIdleIfNeeded()
     return count
   }
@@ -403,6 +450,8 @@ export class SubagentManager implements SubagentToolHandler {
   private startWorker(record: SubagentRecord): void {
     record.status = 'running'
     record.startedAt = Date.now()
+    record.lastActivityAt = record.startedAt
+    record.currentActivity = 'starting'
 
     let workerDir: string
     try {
@@ -411,10 +460,16 @@ export class SubagentManager implements SubagentToolHandler {
       const errMsg = err instanceof Error ? err.message : String(err)
       record.status = 'failed'
       record.finishedAt = Date.now()
+      record.currentActivity = undefined
       record.error = errMsg
       this.recordCompletion(record)
+      this.deps.onStateChange?.(record.chatId)
       void this.deps
-        .deliverError(record.chatId, `Subagent \`${record.id}\` (${record.role}) failed to start: ${errMsg}`, record.replyTo)
+        .deliverError(
+          record.deliveryChatId,
+          `Subagent \`${record.id}\` (${record.role}) failed to start: ${errMsg}`,
+          record.deliveryReplyTo,
+        )
         .catch(() => {})
       this.pumpQueue()
       return
@@ -441,18 +496,26 @@ export class SubagentManager implements SubagentToolHandler {
       const errMsg = err instanceof Error ? err.message : String(err)
       record.status = 'failed'
       record.finishedAt = Date.now()
+      record.currentActivity = undefined
       record.error = errMsg
       this.recordCompletion(record)
+      this.deps.onStateChange?.(record.chatId)
       void this.deps
-        .deliverError(record.chatId, `Subagent \`${record.id}\` (${record.role}) failed to spawn: ${errMsg}`, record.replyTo)
+        .deliverError(
+          record.deliveryChatId,
+          `Subagent \`${record.id}\` (${record.role}) failed to spawn: ${errMsg}`,
+          record.deliveryReplyTo,
+        )
         .catch(() => {})
       this.pumpQueue()
       return
     }
 
+    const customWrite = this.deps.createLogWriter?.(record)
     const logger = new TerminalStreamLogger({
       enabled: this.deps.runtime.streamLog,
       showThinking: this.deps.runtime.showThinking,
+      ...(customWrite ? { write: customWrite, color: true } : {}),
     })
 
     const defaults = this.deps.getChatDefaults(record.chatId)
@@ -471,17 +534,18 @@ export class SubagentManager implements SubagentToolHandler {
       textBuffer: '',
       stderrLines: [],
       settled: false,
-      stopTyping: this.deps.startTyping?.(record.chatId),
+      stopTyping: this.deps.startTyping?.(record.deliveryChatId),
     }
 
     if (this.deps.runtime.subagentTimeoutMs > 0) {
       worker.timeoutTimer = setTimeout(() => {
         if (worker.settled) return
-        const mins = Math.round(this.deps.runtime.subagentTimeoutMs / 60_000)
-        const timeoutMsg = `timed out after ${mins > 0 ? `${mins}m` : `${this.deps.runtime.subagentTimeoutMs}ms`}`
+        const timeoutMsg = `timed out after ${this.formatTimeoutLabel(this.deps.runtime.subagentTimeoutMs)}`
         this.finishWorker(worker, 'failed', { error: timeoutMsg, notifyDiscord: true })
       }, this.deps.runtime.subagentTimeoutMs)
     }
+
+    this.resetStallTimer(worker)
 
     this.active.set(record.id, worker)
 
@@ -512,6 +576,9 @@ export class SubagentManager implements SubagentToolHandler {
       while (true) {
         const { value, done } = await reader.read()
         if (done) break
+        if (value && value.length > 0 && !worker.settled) {
+          this.resetStallTimer(worker)
+        }
         buffer += decoder.decode(value, { stream: true })
 
         let idx = buffer.indexOf('\n')
@@ -541,6 +608,9 @@ export class SubagentManager implements SubagentToolHandler {
       while (true) {
         const { value, done } = await reader.read()
         if (done) break
+        if (value && value.length > 0 && !worker.settled) {
+          this.resetStallTimer(worker)
+        }
         buffer += decoder.decode(value, { stream: true })
         let idx = buffer.indexOf('\n')
         while (idx !== -1) {
@@ -550,6 +620,15 @@ export class SubagentManager implements SubagentToolHandler {
             worker.stderrLines.push(line)
             if (worker.stderrLines.length > 30) worker.stderrLines.shift()
             console.error(`[subagent:${worker.record.id}:stderr] ${line}`)
+            if (!worker.settled && isAuthPromptStderrLine(line)) {
+              const authErr = new AgyAuthRequiredError(line)
+              this.deps.onAuthRequired?.(worker.record.chatId, authErr)
+              this.finishWorker(worker, 'failed', {
+                error: authErr.message,
+                notifyDiscord: true,
+              })
+              return
+            }
           }
           idx = buffer.indexOf('\n')
         }
@@ -566,6 +645,13 @@ export class SubagentManager implements SubagentToolHandler {
     if (worker.settled) return
 
     const tail = worker.stderrLines.slice(-5).join('\n')
+    if (isAuthErrorText(tail)) {
+      const authErr = new AgyAuthRequiredError(tail)
+      this.deps.onAuthRequired?.(worker.record.chatId, authErr)
+      this.finishWorker(worker, 'failed', { error: authErr.message, notifyDiscord: true })
+      return
+    }
+
     const msg = `subagent process exited unexpectedly (code ${exitCode})${tail ? `:\n${tail}` : ''}`
     this.finishWorker(worker, 'failed', { error: msg, notifyDiscord: true })
   }
@@ -582,6 +668,7 @@ export class SubagentManager implements SubagentToolHandler {
 
     if (evt.event === 'init') {
       const init = evt as AgyInitEvent
+      this.deps.onAuthRecovered?.()
       if (init.conversation_id) {
         worker.record.conversationId = init.conversation_id
         worker.logger.attachConversation(init.conversation_id, false)
@@ -595,7 +682,9 @@ export class SubagentManager implements SubagentToolHandler {
         worker.record.conversationId = update.conversation_id
       }
       if (update) {
+        worker.record.lastActivityAt = Date.now()
         worker.logger.onStepUpdate(update)
+        this.updateWorkerActivity(worker.record, update)
       }
       if (update?.step_type === 'agent_response' && typeof update.text_delta === 'string') {
         worker.textBuffer += update.text_delta
@@ -613,13 +702,27 @@ export class SubagentManager implements SubagentToolHandler {
       const text = (res?.response ?? worker.textBuffer ?? '').trim()
 
       if (status !== 'SUCCESS' && !text && !worker.record.repliedViaTool) {
-        const errMsg = res?.error || `agy returned status ${status}`
+        const rawErr = res?.error || `agy returned status ${status}`
+        if (isAuthErrorText(rawErr)) {
+          const authErr = new AgyAuthRequiredError(rawErr)
+          this.deps.onAuthRequired?.(worker.record.chatId, authErr)
+          this.finishWorker(worker, 'failed', {
+            error: authErr.message,
+            durationSeconds: res?.duration_seconds,
+            notifyDiscord: true,
+          })
+          return
+        }
         this.finishWorker(worker, 'failed', {
-          error: errMsg,
+          error: rawErr,
           durationSeconds: res?.duration_seconds,
           notifyDiscord: true,
         })
         return
+      }
+
+      if (status === 'SUCCESS') {
+        this.deps.onAuthRecovered?.()
       }
 
       const finalText =
@@ -655,6 +758,7 @@ export class SubagentManager implements SubagentToolHandler {
     const now = Date.now()
     worker.record.status = outcome
     worker.record.finishedAt = now
+    worker.record.currentActivity = undefined
     worker.record.durationSeconds =
       details.durationSeconds ??
       (worker.record.startedAt ? (now - worker.record.startedAt) / 1000 : undefined)
@@ -680,7 +784,7 @@ export class SubagentManager implements SubagentToolHandler {
         const body = text.trim() || '(subagent completed with no text output)'
         this.trackDelivery(
           this.deps
-            .deliverText(worker.record.chatId, body, worker.record.replyTo)
+            .deliverText(worker.record.deliveryChatId, body, worker.record.deliveryReplyTo)
             .then(() => {
               worker.logger.onDeliveryOutcome(`posted to Discord (${worker.record.id})`)
             })
@@ -703,7 +807,9 @@ export class SubagentManager implements SubagentToolHandler {
       if (details.notifyDiscord) {
         const notice = `Subagent \`${worker.record.id}\` (${worker.record.role}) failed:\n\`\`\`\n${errMsg.slice(0, 1200)}\n\`\`\``
         this.trackDelivery(
-          this.deps.deliverError(worker.record.chatId, notice, worker.record.replyTo).catch(() => {}),
+          this.deps
+            .deliverError(worker.record.deliveryChatId, notice, worker.record.deliveryReplyTo)
+            .catch(() => {}),
         )
       }
     } else {
@@ -712,7 +818,41 @@ export class SubagentManager implements SubagentToolHandler {
       worker.logger.onDeliveryOutcome(`cancelled (${worker.record.id})`, true)
     }
 
+    this.deps.onWorkerCompleted?.(worker.record)
+    this.deps.onStateChange?.(worker.record.chatId)
     this.pumpQueue()
+  }
+
+  private updateWorkerActivity(record: SubagentRecord, update: AgyStepUpdate): void {
+    let next = record.currentActivity
+    if (update.step_type === 'tool') {
+      const name = update.tool_name || update.tool_info?.name || 'tool'
+      if (update.state === 'ACTIVE') {
+        record.toolCount += 1
+        next = `⚙ ${formatToolSummary(name, update.tool_info?.parameters)}`
+      } else if (update.state === 'DONE') {
+        next = `✓ ${name}`
+      }
+    } else if (update.step_type === 'subagent') {
+      const refs = update.subagent_info?.subagents ?? []
+      const label =
+        refs.length > 0
+          ? refs.map(r => r.role || r.type_name || 'subagent').join(', ')
+          : update.tool_name || 'subagent'
+      if (update.state === 'ACTIVE') {
+        record.toolCount += 1
+        next = `🤖 ${label}`
+      } else if (update.state === 'DONE') {
+        next = `✓ ${label}`
+      }
+    } else if (update.step_type === 'agent_response') {
+      if (update.text_delta) next = '✍ writing response'
+      else if (update.thinking_delta) next = '💭 thinking'
+    }
+    if (next !== record.currentActivity) {
+      record.currentActivity = next
+      this.deps.onStateChange?.(record.chatId)
+    }
   }
 
   private trackDelivery(promise: Promise<void>): void {
@@ -723,10 +863,34 @@ export class SubagentManager implements SubagentToolHandler {
     })
   }
 
+  private formatTimeoutLabel(ms: number): string {
+    if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`
+    if (ms >= 1000) return `${Math.round(ms / 1000)}s`
+    return `${ms}ms`
+  }
+
+  private resetStallTimer(worker: ActiveWorker): void {
+    if (worker.stallTimer) {
+      clearTimeout(worker.stallTimer)
+      worker.stallTimer = undefined
+    }
+    const stallMs = this.deps.runtime.subagentStallTimeoutMs
+    if (worker.settled || stallMs <= 0) return
+    worker.stallTimer = setTimeout(() => {
+      if (worker.settled) return
+      const stallMsg = `stalled (no activity for ${this.formatTimeoutLabel(stallMs)})`
+      this.finishWorker(worker, 'failed', { error: stallMsg, notifyDiscord: true })
+    }, stallMs)
+  }
+
   private cleanupWorkerProcess(worker: ActiveWorker): void {
     if (worker.timeoutTimer) {
       clearTimeout(worker.timeoutTimer)
       worker.timeoutTimer = undefined
+    }
+    if (worker.stallTimer) {
+      clearTimeout(worker.stallTimer)
+      worker.stallTimer = undefined
     }
     if (worker.stopTyping) {
       try {

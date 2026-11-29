@@ -153,6 +153,11 @@ describe('security guards and token storage', () => {
       'AGY_EFFORT',
       'AGY_COORDINATOR_EFFORT',
       'AGY_SUBAGENT_EFFORT',
+      'AGY_SUBAGENT_TIMEOUT_MS',
+      'AGY_SUBAGENT_STALL_TIMEOUT_MS',
+      'AGY_SUBAGENT_THREADS',
+      'AGY_DISCORD_LIVE_STATUS',
+      'AGY_DASHBOARD',
     ] as const
     const prev = Object.fromEntries(keys.map(k => [k, process.env[k]]))
     try {
@@ -161,17 +166,33 @@ describe('security guards and token storage', () => {
       delete process.env.AGY_EFFORT
       delete process.env.AGY_COORDINATOR_EFFORT
       delete process.env.AGY_SUBAGENT_EFFORT
+      delete process.env.AGY_SUBAGENT_TIMEOUT_MS
+      delete process.env.AGY_SUBAGENT_STALL_TIMEOUT_MS
+      delete process.env.AGY_SUBAGENT_THREADS
+      delete process.env.AGY_DISCORD_LIVE_STATUS
+      delete process.env.AGY_DASHBOARD
 
       const cfg = loadRuntimeConfig(dir)
       expect(cfg.subagentsEnabled).toBe(true)
       expect(cfg.coordinatorEffort).toBe('low')
       expect(cfg.subagentEffort).toBe('high')
+      expect(cfg.subagentTimeoutMs).toBe(0)
+      expect(cfg.subagentStallTimeoutMs).toBe(10 * 60 * 1000)
+      expect(cfg.subagentThreads).toBe('auto')
+      expect(cfg.discordLiveStatus).toBe(true)
+      expect(cfg.dashboardMode).toBe('auto')
 
       process.env.AGY_COORDINATOR_EFFORT = 'medium'
       process.env.AGY_SUBAGENT_EFFORT = 'xhigh'
+      process.env.AGY_SUBAGENT_THREADS = 'off'
+      process.env.AGY_DISCORD_LIVE_STATUS = 'false'
+      process.env.AGY_DASHBOARD = 'off'
       const custom = loadRuntimeConfig(dir)
       expect(custom.coordinatorEffort).toBe('medium')
       expect(custom.subagentEffort).toBe('xhigh')
+      expect(custom.subagentThreads).toBe('off')
+      expect(custom.discordLiveStatus).toBe(false)
+      expect(custom.dashboardMode).toBe('off')
     } finally {
       for (const k of keys) {
         if (prev[k] === undefined) delete process.env[k]
