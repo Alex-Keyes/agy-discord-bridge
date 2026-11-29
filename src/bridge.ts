@@ -35,6 +35,7 @@ import {
 import { DiscordSubagentStatusBoard } from './discord-status.ts'
 import { DiscordToolbox } from './discord-tools.ts'
 import { startDiscordMcpServer } from './mcp-server.ts'
+import { GitHubPrWatcher, isPrWebhookCandidate } from './pr-watcher.ts'
 import {
   evaluateGroupPolicy,
   needsMentionCheck,
@@ -64,6 +65,7 @@ const authAlerts = new AuthAlertTracker()
 let sessions: AgySessionManager
 let subagents: SubagentManager
 let discordStatusBoard: DiscordSubagentStatusBoard
+let prWatcher: GitHubPrWatcher
 let dashboard: TerminalDashboard | null = null
 let connectedBotTag = ''
 
@@ -117,15 +119,38 @@ const toolbox = new DiscordToolbox(
   accessStore,
   (targetChatId, parentChannelId, caller) => {
     if (caller.kind === 'subagent') {
-      subagents?.markReplied(caller.subagentId)
+      subagents?.markReplied(caller.subagentId, targetChatId, parentChannelId)
     } else {
       sessions?.markReplied(targetChatId, parentChannelId)
     }
   },
   {
     subagentThreadMode: runtime.subagentThreads,
+    onThreadMessage: (threadId, parentChannelId, text) => {
+      prWatcher?.observeText(threadId, text, { parentChannelId })
+    },
+    onThreadArchived: threadId => {
+      prWatcher?.untrackThread(threadId)
+    },
   },
 )
+
+prWatcher = new GitHubPrWatcher({
+  stateDir,
+  enabled: runtime.prWatchEnabled,
+  pollIntervalMs: runtime.prWatchIntervalMs,
+  archiveOnClose: runtime.prWatchArchiveOnClose,
+  ghBin: runtime.ghBin,
+  archiveThread: async (threadId, notice) => {
+    return await toolbox.archiveThread(threadId, {
+      message: notice,
+      skipIfArchived: true,
+      reason: 'Linked GitHub PR merged/closed',
+    })
+  },
+})
+
+toolbox.setPrWatchHandler(runtime.prWatchEnabled ? prWatcher : null)
 
 const mcpBridge = startDiscordMcpServer(toolbox, {
   enableSubagents: runtime.subagentsEnabled,
@@ -197,6 +222,9 @@ async function sendTextToChannel(
         : {}),
     })
     if (sent?.id) toolbox.noteSent(sent.id)
+  }
+  if (ch.isThread()) {
+    prWatcher.observeText(ch.id, text, { parentChannelId: ch.parentId })
   }
 }
 
@@ -552,6 +580,9 @@ async function sendFallbackReply(msg: Message, text: string, access: AccessConfi
       if (sent?.id) toolbox.noteSent(sent.id)
     }
   }
+  if (msg.channel.isThread()) {
+    prWatcher.observeText(msg.channelId, text, { parentChannelId: msg.channel.parentId })
+  }
 }
 
 async function handleCommand(msg: Message, text: string): Promise<boolean> {
@@ -570,6 +601,7 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
         '- `!agy stop [id|all]` — Cancel active turn, a specific subagent ID, or everything (`all`)',
         '- `!agy cwd <path>` — Switch working directory and start a fresh conversation',
         `- \`!agy mode <${VALID_MODES.join('|')}\>\` — Change permission mode for this channel`,
+        '- `!agy watch [pr_url|list|unwatch [pr_url]]` — Manage GitHub PR merge auto-archiving for threads',
       ].join('\n'),
     )
     toolbox.noteSent(sent.id)
@@ -595,6 +627,9 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
         `- **Queued turns**: ${st.queued}`,
         `- **Subagents**: ${runtime.subagentsEnabled ? `${saAll.running.length}/${saAll.maxConcurrent} running (${saChat.running.length} in this chat, ${saAll.queued.length} queued)` : 'disabled'}`,
         ...activeLines,
+        runtime.prWatchEnabled && prWatcher.size > 0
+          ? `- **PR watches**: ${prWatcher.size} tracked (${prWatcher.getEntries(chatId).length} in this thread)`
+          : null,
         authAlerts.isExpired
           ? `- **Auth**: ⚠️ expired — run \`agy\` interactively on the host to sign back in`
           : null,
@@ -691,6 +726,41 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
     return true
   }
 
+  if (sub === 'watch' || sub === 'watches') {
+    const arg1 = parts[1]?.trim()
+    if (!arg1 || arg1.toLowerCase() === 'list') {
+      const scope = arg1?.toLowerCase() === 'list' && parts[2]?.toLowerCase() === 'all'
+        ? undefined
+        : msg.channel.isThread()
+          ? chatId
+          : undefined
+      const summary = prWatcher.list(scope)
+      const sent = await msg.reply(`\`\`\`\n${summary.slice(0, 1900)}\n\`\`\``)
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    if (!msg.channel.isThread()) {
+      const sent = await msg.reply(
+        'Run `!agy watch <pr_url>` or `!agy watch unwatch` inside a Discord thread (or `!agy watch list` from anywhere).',
+      )
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    if (arg1.toLowerCase() === 'unwatch' || arg1.toLowerCase() === 'remove') {
+      const res = prWatcher.untrack(chatId, parts[2])
+      const sent = await msg.reply(res.message)
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const res = prWatcher.trackFromUrl(chatId, arg1, {
+      parentChannelId: msg.channel.parentId,
+      source: 'explicit',
+    })
+    const sent = await msg.reply(res.message)
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
   const sent = await msg.reply(`Unknown command \`!agy ${sub}\`. Run \`!agy help\`.`)
   toolbox.noteSent(sent.id)
   return true
@@ -712,8 +782,12 @@ client.once('clientReady', readyClient => {
   const subagentMode = runtime.subagentsEnabled
     ? `on (max ${runtime.maxSubagents}, coord=${runtime.coordinatorEffort ?? 'default'}, worker=${runtime.subagentEffort ?? 'default'}, threads=${runtime.subagentThreads}, liveStatus=${runtime.discordLiveStatus})`
     : 'off'
+  const prWatchMode = runtime.prWatchEnabled
+    ? `on (webhook${runtime.prWatchIntervalMs > 0 ? `+poll ${Math.round(runtime.prWatchIntervalMs / 1000)}s` : '-only'}, ${prWatcher.size} tracked)`
+    : 'off'
+  prWatcher.start()
   console.log(
-    `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
+    `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | PRWatch: ${prWatchMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
   )
   console.log(`[bridge] Discord MCP server listening on ${mcpBridge.url}`)
   dashboard?.requestRender()
@@ -723,9 +797,25 @@ client.on('error', err => {
   process.stderr.write(`[bridge] Discord client error: ${err}\n`)
 })
 
+client.on('threadUpdate', (_oldThread, newThread) => {
+  if (newThread.archived) {
+    prWatcher.untrackThread(newThread.id)
+  }
+})
+
+client.on('threadDelete', thread => {
+  prWatcher.untrackThread(thread.id)
+})
+
 client.on('messageCreate', msg => {
-  if (msg.author.bot) return
   if (msg.type === MessageType.ThreadStarterMessage) return
+  if (isPrWebhookCandidate(msg, client.user?.id)) {
+    void prWatcher.handleDiscordMessage(msg).catch(err => {
+      process.stderr.write(`[bridge] PR webhook handling failed: ${err}\n`)
+    })
+    return
+  }
+  if (msg.author.bot) return
   handleInbound(msg).catch(err => {
     process.stderr.write(`[bridge] handleInbound failed: ${err}\n`)
   })
@@ -766,6 +856,10 @@ async function handleInbound(msg: Message): Promise<void> {
 
   if (await handleCommand(msg, cleanedText)) return
   if (!cleanedText && msg.attachments.size === 0) return
+
+  if (msg.channel.isThread() && cleanedText) {
+    prWatcher.observeText(msg.channelId, cleanedText, { parentChannelId: msg.channel.parentId })
+  }
 
   const isDynamicAmbient = result.isDynamicAmbient
 
@@ -861,6 +955,7 @@ function shutdown(signal: string): void {
   shuttingDown = true
   dashboard?.stop()
   console.log(`[bridge] Received ${signal}, shutting down...`)
+  prWatcher.stop()
   discordStatusBoard.dispose()
   subagents.disposeAll()
   sessions.disposeAll()

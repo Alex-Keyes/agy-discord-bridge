@@ -158,6 +158,10 @@ describe('security guards and token storage', () => {
       'AGY_SUBAGENT_THREADS',
       'AGY_DISCORD_LIVE_STATUS',
       'AGY_DASHBOARD',
+      'AGY_PR_WATCH',
+      'AGY_PR_WATCH_INTERVAL_MS',
+      'AGY_PR_WATCH_ARCHIVE_ON_CLOSE',
+      'GH_BIN',
     ] as const
     const prev = Object.fromEntries(keys.map(k => [k, process.env[k]]))
     try {
@@ -171,6 +175,10 @@ describe('security guards and token storage', () => {
       delete process.env.AGY_SUBAGENT_THREADS
       delete process.env.AGY_DISCORD_LIVE_STATUS
       delete process.env.AGY_DASHBOARD
+      delete process.env.AGY_PR_WATCH
+      delete process.env.AGY_PR_WATCH_INTERVAL_MS
+      delete process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE
+      delete process.env.GH_BIN
 
       const cfg = loadRuntimeConfig(dir)
       expect(cfg.subagentsEnabled).toBe(true)
@@ -181,18 +189,33 @@ describe('security guards and token storage', () => {
       expect(cfg.subagentThreads).toBe('auto')
       expect(cfg.discordLiveStatus).toBe(true)
       expect(cfg.dashboardMode).toBe('auto')
+      expect(cfg.prWatchEnabled).toBe(true)
+      expect(cfg.prWatchIntervalMs).toBe(60_000)
+      expect(cfg.prWatchArchiveOnClose).toBe(false)
+      expect(cfg.ghBin).toBe('gh')
 
       process.env.AGY_COORDINATOR_EFFORT = 'medium'
       process.env.AGY_SUBAGENT_EFFORT = 'xhigh'
       process.env.AGY_SUBAGENT_THREADS = 'off'
       process.env.AGY_DISCORD_LIVE_STATUS = 'false'
       process.env.AGY_DASHBOARD = 'off'
+      process.env.AGY_PR_WATCH = 'false'
+      process.env.AGY_PR_WATCH_INTERVAL_MS = '30000'
+      process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE = 'true'
+      process.env.GH_BIN = '/usr/local/bin/gh'
       const custom = loadRuntimeConfig(dir)
       expect(custom.coordinatorEffort).toBe('medium')
       expect(custom.subagentEffort).toBe('xhigh')
       expect(custom.subagentThreads).toBe('off')
       expect(custom.discordLiveStatus).toBe(false)
       expect(custom.dashboardMode).toBe('off')
+      expect(custom.prWatchEnabled).toBe(false)
+      expect(custom.prWatchIntervalMs).toBe(30_000)
+      expect(custom.prWatchArchiveOnClose).toBe(true)
+      expect(custom.ghBin).toBe('/usr/local/bin/gh')
+
+      process.env.AGY_PR_WATCH_INTERVAL_MS = '0'
+      expect(loadRuntimeConfig(dir).prWatchIntervalMs).toBe(0)
     } finally {
       for (const k of keys) {
         if (prev[k] === undefined) delete process.env[k]

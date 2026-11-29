@@ -2,11 +2,11 @@
 
 A full-featured Discord channel bridge and MCP toolkit for **Google Antigravity CLI (`agy`)**, built for feature parity with Claude Code's official Discord connector.
 
-When a message arrives on Discord, the bridge gates it against your allowlist, forwards it into a persistent multi-turn `agy` session (`--input-format stream-json --output-format stream-json`), and automatically attaches an in-process **Streamable HTTP MCP server** giving Antigravity native Discord tools (`reply`, `react`, `list_emojis`, `edit_message`, `fetch_messages`, `download_attachment`, `create_thread`).
+When a message arrives on Discord, the bridge gates it against your allowlist, forwards it into a persistent multi-turn `agy` session (`--input-format stream-json --output-format stream-json`), and automatically attaches an in-process **Streamable HTTP MCP server** giving Antigravity native Discord tools (`reply`, `react`, `list_emojis`, `edit_message`, `fetch_messages`, `download_attachment`, `create_thread`, `archive_thread`, `watch_pr`).
 
 ## Features
 
-- **All 7 Discord MCP tools** — injected automatically into every `agy` session via an ephemeral loopback Streamable HTTP MCP server (`127.0.0.1` + per-boot Bearer token, zero global `mcp_config.json` edits required):
+- **Full Discord MCP toolkit** — injected automatically into every `agy` session via an ephemeral loopback Streamable HTTP MCP server (`127.0.0.1` + per-boot Bearer token, zero global `mcp_config.json` edits required):
   - `reply` (auto-chunked, optional `reply_to`, up to 10 file attachments × 25MB with state-exfiltration protection)
   - `react` (Unicode & custom `<:name:id>` emoji)
   - `list_emojis` (server + application custom emoji discovery, role/availability filtering, query filter)
@@ -14,13 +14,16 @@ When a message arrives on Discord, the bridge gates it against your allowlist, f
   - `fetch_messages` (oldest-first history lookback up to 100 messages with `+Natt` markers)
   - `download_attachment` (on-demand download to local inbox)
   - `create_thread` (start public threads from a channel or message)
+  - `archive_thread` (archive and optionally lock a thread, with an optional final closing message)
+  - `watch_pr` (explicitly link/unwatch a thread with a GitHub PR URL for automatic post-merge archiving)
+- **GitHub PR merge watcher (thread auto-archiving)** — automatically detects GitHub PR URLs (`https://github.com/<owner>/<repo>/pull/<num>`) posted in threads or subagent tasks, persists watched threads in `~/.agy-discord/pr-watches.json`, listens for GitHub Discord webhook / bot merge notifications (embeds, push merge commits, or plain text — without triggering AI chat replies) to archive tracked threads **immediately** on merge, and runs periodic `gh pr view` / GitHub REST API polling (default `60s`, or `0` for webhook-only) with rate-limit backoff as a gentle fallback. Posts `✅ PR #<num> merged — archiving thread.` and archives the Discord thread automatically once the PR merges.
 - **Parallel background subagents (`spawn_subagent`, `list_subagents`, `cancel_subagent`)** — each channel session acts as a fast coordinator that answers simple messages immediately and delegates heavy or multi-step work to parallel background `agy` worker processes (configurable concurrency via `AGY_MAX_SUBAGENTS`, isolated per-worker MCP endpoints, zero head-of-line blocking, dedicated per-subagent Discord threads via `AGY_SUBAGENT_THREADS=auto` with seamless thread follow-up session handoff, a live-updating Discord worker status board via `AGY_DISCORD_LIVE_STATUS=true`, automatic `<subagent_updates>` context handoff back to the coordinator, and independent `AGY_COORDINATOR_EFFORT` / `AGY_SUBAGENT_EFFORT` tuning).
 - **Zero double-posting, zero silent drops, and optional dynamic responses** — if Antigravity calls `reply`, the bridge skips duplicate posting; if it responds in plain text without calling `reply`, the bridge posts the response automatically; and in `--dynamic` channels (or anytime the agent outputs `NO_REPLY`), Antigravity can observe all messages and selectively chime in, react, or stay silent.
 - **Persistent sessions per channel / thread / DM** — keeps a warm `agy` process per chat, queues concurrent turns safely, saves `conversation_id` in `~/.agy-discord/sessions.json` to resume seamlessly across restarts, and reaps idle processes to save memory.
 - **Interactive live terminal dashboard & stream view** — when running in a TTY (`AGY_DASHBOARD=auto`), renders a live split TUI showing the **Coordinator** status, a selectable list of running/queued/recent **Subagents** with live tool activity and elapsed time, and an isolated per-agent live log pane (`↑/↓` select, `l` toggle all/selected logs, `[/]` scroll, `x` cancel selected worker, `q` quit). Falls back cleanly to linear streaming (`AGY_DASHBOARD=off`) when piped.
 - **Full access control & security** — DM pairing codes (1h TTL, 2-reply cap, 3-pending cap, confirmation DM on approval), allowlists, per-channel guild opt-in, thread inheritance, reply-to-bot & `mentionPatterns` detection, `DISCORD_ACCESS_MODE=static`, corrupt config recovery, and bot-loop prevention.
 - **Antigravity Plugin included (`./plugin`)** — install with `agy plugin install ./plugin` to get `/discord:access` and `/discord:configure` slash commands in interactive `agy` sessions.
-- **In-chat control commands** — `!agy status`, `!agy workers`, `!agy reset`, `!agy stop [id|all]`, `!agy cwd <path>`, `!agy mode <mode>`, `!agy help`.
+- **In-chat control commands** — `!agy status`, `!agy workers`, `!agy watch`, `!agy reset`, `!agy stop [id|all]`, `!agy cwd <path>`, `!agy mode <mode>`, `!agy help`.
 
 ## Prerequisites
 
@@ -37,7 +40,7 @@ When a message arrives on Discord, the bridge gates it against your allowlist, f
    - Click **Reset Token** and copy the token.
 3. Go to **OAuth2 → URL Generator**:
    - Scope: `bot`
-   - Bot Permissions: `View Channels`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Read Message History`, `Attach Files`, `Add Reactions`
+   - Bot Permissions: `View Channels`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Manage Threads`, `Read Message History`, `Attach Files`, `Add Reactions`
    - Integration Type: **Guild Install**
 4. Open the Generated URL and add the bot to your server.
 
@@ -104,6 +107,8 @@ See **[ACCESS.md](./ACCESS.md)** for full access control, mention regexes, and d
 | `fetch_messages` | Fetch recent channel history oldest-first (up to 100 messages) with IDs and `+Natt` attachment markers. |
 | `download_attachment` | Download attachments from a message ID into `~/.agy-discord/inbox/` and return local paths. |
 | `create_thread` | Start a public thread in an opted-in text/announcement channel and return its `chat_id`. |
+| `archive_thread` | Archive (and optionally lock) a Discord thread by `thread_id` / `chat_id`, with an optional final closing message. |
+| `watch_pr` | Explicitly link or unwatch a Discord thread with a GitHub PR URL for automatic post-merge thread archiving. |
 | `spawn_subagent` | *(Coordinator only)* Spawn an asynchronous parallel `agy` worker subagent for heavy/multi-step tasks so the channel stays immediately responsive. |
 | `list_subagents` | *(Coordinator only)* List running, queued, and recently completed background subagents. |
 | `cancel_subagent` | *(Coordinator only)* Cancel a running or queued background subagent by ID. |

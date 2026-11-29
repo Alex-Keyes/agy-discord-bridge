@@ -286,10 +286,20 @@ export class SubagentManager implements SubagentToolHandler {
     return { id, role, status: 'queued', queuePosition: pos > 0 ? pos : 1, threadId }
   }
 
-  markReplied(subagentId: string): void {
+  markReplied(
+    subagentId: string,
+    targetChatId?: string,
+    parentChannelId?: string | null,
+  ): void {
     const worker = this.active.get(subagentId)
     if (worker) {
-      worker.record.repliedViaTool = true
+      if (
+        !targetChatId ||
+        worker.record.deliveryChatId === targetChatId ||
+        (parentChannelId != null && worker.record.deliveryChatId === parentChannelId)
+      ) {
+        worker.record.repliedViaTool = true
+      }
       this.resetStallTimer(worker)
     }
   }

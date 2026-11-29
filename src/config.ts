@@ -85,6 +85,10 @@ export interface RuntimeConfig {
   autoDownloadAttachments: boolean
   streamLog: boolean
   showThinking: boolean
+  prWatchEnabled: boolean
+  prWatchIntervalMs: number
+  prWatchArchiveOnClose: boolean
+  ghBin: string
 }
 
 export const MAX_CHUNK_LIMIT = 2000
@@ -112,6 +116,7 @@ export function getStatePaths(stateDir = getStateDir()) {
     approvedDir: join(stateDir, 'approved'),
     envFile: join(stateDir, '.env'),
     sessionsFile: join(stateDir, 'sessions.json'),
+    prWatchesFile: join(stateDir, 'pr-watches.json'),
     inboxDir: join(stateDir, 'inbox'),
   }
 }
@@ -237,6 +242,19 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
   const baseModel = process.env.AGY_MODEL?.trim() || undefined
   const baseEffort = process.env.AGY_EFFORT?.trim() || undefined
 
+  const prWatchEnabled =
+    process.env.AGY_PR_WATCH !== 'false' && process.env.AGY_PR_WATCH !== '0'
+  const prWatchIntervalRaw = Number(process.env.AGY_PR_WATCH_INTERVAL_MS ?? 60_000)
+  const prWatchIntervalMs =
+    Number.isFinite(prWatchIntervalRaw) && prWatchIntervalRaw === 0
+      ? 0
+      : Number.isFinite(prWatchIntervalRaw) && prWatchIntervalRaw >= 5_000
+        ? Math.floor(prWatchIntervalRaw)
+        : 60_000
+  const prWatchArchiveOnClose =
+    process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE === 'true' ||
+    process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE === '1'
+
   return {
     token,
     agyBin: process.env.AGY_BIN?.trim() || 'agy',
@@ -266,6 +284,10 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     autoDownloadAttachments: process.env.DISCORD_AUTO_DOWNLOAD_ATTACHMENTS === 'true',
     streamLog: process.env.AGY_STREAM_LOG !== 'false' && process.env.AGY_STREAM_LOG !== '0',
     showThinking: process.env.AGY_SHOW_THINKING !== 'false' && process.env.AGY_SHOW_THINKING !== '0',
+    prWatchEnabled,
+    prWatchIntervalMs,
+    prWatchArchiveOnClose,
+    ghBin: process.env.GH_BIN?.trim() || 'gh',
   }
 }
 

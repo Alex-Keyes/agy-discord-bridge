@@ -4,7 +4,7 @@ import { join } from 'path'
 import { startDiscordMcpServer } from '../src/mcp-server.ts'
 
 describe('in-process Streamable HTTP MCP server', () => {
-  test('enforces Bearer auth, lists all 7 Discord tools, and executes tool calls', async () => {
+  test('enforces Bearer auth, lists all 9 Discord tools, and executes tool calls', async () => {
     const calls: Array<{ name: string; args: Record<string, unknown> }> = []
     const srv = startDiscordMcpServer({
       async callTool(name, args) {
@@ -22,6 +22,8 @@ describe('in-process Streamable HTTP MCP server', () => {
       const agentsMd = readFileSync(agentsMdPath, 'utf8')
       expect(agentsMd).toContain('mode="dynamic"')
       expect(agentsMd).toContain('NO_REPLY')
+      expect(agentsMd).toContain('archive_thread')
+      expect(agentsMd).toContain('watch_pr')
       const mcpCfg = JSON.parse(readFileSync(mcpCfgPath, 'utf8'))
       expect(mcpCfg.mcpServers.discord.serverUrl).toBe(srv.url)
       expect(mcpCfg.mcpServers.discord.headers.Authorization).toBe(`Bearer ${srv.bearerToken}`)
@@ -52,6 +54,7 @@ describe('in-process Streamable HTTP MCP server', () => {
       }
       const toolNames = listBody.result.tools.map(t => t.name).sort()
       expect(toolNames).toEqual([
+        'archive_thread',
         'create_thread',
         'download_attachment',
         'edit_message',
@@ -59,6 +62,7 @@ describe('in-process Streamable HTTP MCP server', () => {
         'list_emojis',
         'react',
         'reply',
+        'watch_pr',
       ])
 
       // Call a tool
@@ -115,7 +119,7 @@ describe('in-process Streamable HTTP MCP server', () => {
       const coordAgentsMd = readFileSync(join(srv.runtimeDir, 'AGENTS.md'), 'utf8')
       expect(coordAgentsMd).toContain('spawn_subagent')
 
-      // Coordinator /mcp lists all 10 tools
+      // Coordinator /mcp lists all 12 tools
       const coordListRes = await fetch(srv.url, {
         method: 'POST',
         headers: authHeaders,
@@ -126,6 +130,7 @@ describe('in-process Streamable HTTP MCP server', () => {
         result: { tools: Array<{ name: string }> }
       }
       expect(coordListBody.result.tools.map(t => t.name).sort()).toEqual([
+        'archive_thread',
         'cancel_subagent',
         'create_thread',
         'download_attachment',
@@ -136,6 +141,7 @@ describe('in-process Streamable HTTP MCP server', () => {
         'react',
         'reply',
         'spawn_subagent',
+        'watch_pr',
       ])
 
       // Worker runtime workspace points to /mcp/worker/<id>
@@ -154,7 +160,7 @@ describe('in-process Streamable HTTP MCP server', () => {
       })
       expect(unauthWorker.status).toBe(401)
 
-      // Worker endpoint exposes ONLY the 7 Discord tools (no recursive spawn_subagent)
+      // Worker endpoint exposes ONLY the 9 base Discord tools (no recursive spawn_subagent)
       const workerListRes = await fetch(workerUrl, {
         method: 'POST',
         headers: authHeaders,
@@ -165,6 +171,7 @@ describe('in-process Streamable HTTP MCP server', () => {
         result: { tools: Array<{ name: string }> }
       }
       expect(workerListBody.result.tools.map(t => t.name).sort()).toEqual([
+        'archive_thread',
         'create_thread',
         'download_attachment',
         'edit_message',
@@ -172,7 +179,11 @@ describe('in-process Streamable HTTP MCP server', () => {
         'list_emojis',
         'react',
         'reply',
+        'watch_pr',
       ])
+      const workerAgentsMd = readFileSync(join(workerDir, 'AGENTS.md'), 'utf8')
+      expect(workerAgentsMd).toContain('archive_thread')
+      expect(workerAgentsMd).toContain('watch_pr')
 
       // Calls on coordinator vs worker endpoints attribute caller accurately
       await fetch(srv.url, {

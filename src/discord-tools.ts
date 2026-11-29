@@ -50,6 +50,32 @@ export interface SubagentToolHandler {
   cancel(subagentId: string): { cancelled: boolean; message: string }
 }
 
+export interface PrWatchToolHandler {
+  trackFromUrl(
+    threadId: string,
+    prUrl: string,
+    options?: { parentChannelId?: string | null; source?: 'auto' | 'explicit' },
+  ): { tracked: boolean; message: string }
+  untrack(threadId: string, prUrl?: string): { removed: number; message: string }
+  list(threadId?: string): string
+}
+
+export interface ArchiveThreadOptions {
+  message?: string
+  locked?: boolean
+  reason?: string
+  /** If true and the thread is already archived, skip sending message or editing. */
+  skipIfArchived?: boolean
+  caller?: ToolCaller
+}
+
+export interface ArchiveThreadResult {
+  threadId: string
+  alreadyArchived: boolean
+  locked: boolean
+  sentMessageIds: string[]
+}
+
 export interface DiscordToolDefinition {
   name: string
   description: string
@@ -172,6 +198,64 @@ export const DISCORD_TOOL_DEFINITIONS: DiscordToolDefinition[] = [
       required: ['chat_id', 'name'],
     },
   },
+  {
+    name: 'archive_thread',
+    description:
+      'Archive (and optionally lock) a Discord thread. Pass thread_id (or chat_id). Optionally include a final message to post right before archiving. Use this when merging a PR or wrapping up a thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_id: {
+          type: 'string',
+          description: 'Discord thread ID to archive. Alias: chat_id.',
+        },
+        chat_id: {
+          type: 'string',
+          description: 'Discord thread ID to archive (alias for thread_id).',
+        },
+        message: {
+          type: 'string',
+          description: 'Optional final message to post in the thread right before archiving.',
+        },
+        locked: {
+          type: 'boolean',
+          description: 'Also lock the thread so only moderators can unarchive it (default: false).',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional Discord audit log reason.',
+        },
+      },
+    },
+  },
+  {
+    name: 'watch_pr',
+    description:
+      'Explicitly link a Discord thread to a GitHub PR URL so the bridge automatically posts a notice and archives the thread once the PR merges. (PR URLs posted in threads are also detected automatically.) Pass unwatch=true to stop watching a PR or thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_id: {
+          type: 'string',
+          description: 'Discord thread ID to watch or unwatch. Alias: chat_id.',
+        },
+        chat_id: {
+          type: 'string',
+          description: 'Discord thread ID (alias for thread_id).',
+        },
+        pr_url: {
+          type: 'string',
+          description:
+            'GitHub PR URL (e.g. https://github.com/owner/repo/pull/123). Required when watching; optional when unwatching to remove all watches for the thread.',
+        },
+        unwatch: {
+          type: 'boolean',
+          description:
+            'Set true to stop watching the specified PR (or all PRs for this thread if pr_url is omitted).',
+        },
+      },
+    },
+  },
 ]
 
 export const SUBAGENT_TOOL_DEFINITIONS: DiscordToolDefinition[] = [
@@ -264,7 +348,14 @@ export class DiscordToolbox {
     caller: ToolCaller,
   ) => void
   private readonly subagentThreadMode: 'auto' | 'off'
+  private readonly onThreadMessage?: (
+    threadId: string,
+    parentChannelId: string | null | undefined,
+    text: string,
+  ) => void
+  private readonly onThreadArchived?: (threadId: string) => void
   private subagentHandler: SubagentToolHandler | null = null
+  private prWatchHandler: PrWatchToolHandler | null = null
 
   constructor(
     client: Client,
@@ -276,16 +367,28 @@ export class DiscordToolbox {
     ) => void,
     options?: {
       subagentThreadMode?: 'auto' | 'off'
+      onThreadMessage?: (
+        threadId: string,
+        parentChannelId: string | null | undefined,
+        text: string,
+      ) => void
+      onThreadArchived?: (threadId: string) => void
     },
   ) {
     this.client = client
     this.accessStore = accessStore
     this.onReplySent = onReplySent
     this.subagentThreadMode = options?.subagentThreadMode ?? 'off'
+    this.onThreadMessage = options?.onThreadMessage
+    this.onThreadArchived = options?.onThreadArchived
   }
 
   setSubagentHandler(handler: SubagentToolHandler | null): void {
     this.subagentHandler = handler
+  }
+
+  setPrWatchHandler(handler: PrWatchToolHandler | null): void {
+    this.prWatchHandler = handler
   }
 
   noteSent(id: string): void {
@@ -369,6 +472,10 @@ export class DiscordToolbox {
           return await this.toolDownloadAttachment(args)
         case 'create_thread':
           return await this.toolCreateThread(args)
+        case 'archive_thread':
+          return await this.toolArchiveThread(args, caller)
+        case 'watch_pr':
+          return await this.toolWatchPr(args)
         case 'spawn_subagent':
         case 'list_subagents':
         case 'cancel_subagent':
@@ -474,6 +581,12 @@ export class DiscordToolbox {
       cwd: args.cwd ? String(args.cwd).trim() : undefined,
     })
 
+    if (res.threadId) {
+      this.onThreadMessage?.(res.threadId, ch.id, task)
+    } else if (ch.isThread()) {
+      this.onThreadMessage?.(ch.id, ch.parentId, task)
+    }
+
     const stateNote =
       res.status === 'queued'
         ? `queued (position ${res.queuePosition ?? 1})`
@@ -561,6 +674,9 @@ export class DiscordToolbox {
     }
 
     const parentId = ch.isThread() ? ch.parentId : null
+    if (ch.isThread()) {
+      this.onThreadMessage?.(ch.id, parentId, text)
+    }
     this.onReplySent?.(ch.id, parentId, caller)
 
     const summary =
@@ -656,7 +772,11 @@ export class DiscordToolbox {
   private async toolEditMessage(args: Record<string, unknown>) {
     const ch = await this.fetchAllowedChannel(String(args.chat_id ?? ''))
     const msg = await ch.messages.fetch(String(args.message_id ?? ''))
-    const edited = await msg.edit(String(args.text ?? ''))
+    const nextText = String(args.text ?? '')
+    const edited = await msg.edit(nextText)
+    if (ch.isThread()) {
+      this.onThreadMessage?.(ch.id, ch.parentId, nextText)
+    }
     return { content: [{ type: 'text' as const, text: `edited (id: ${edited.id})` }] }
   }
 
@@ -724,5 +844,151 @@ export class DiscordToolbox {
         ' As in the parent channel, people must @mention you or reply to one of your messages to reach you there.'
     }
     return { content: [{ type: 'text' as const, text }] }
+  }
+
+  /**
+   * Archives (and optionally locks) an allowlisted Discord thread, optionally
+   * posting a final message beforehand.
+   */
+  async archiveThread(
+    threadId: string,
+    options?: ArchiveThreadOptions,
+  ): Promise<ArchiveThreadResult> {
+    const ch = await this.fetchAllowedChannel(threadId)
+    if (!ch.isThread()) {
+      throw new Error(`channel ${threadId} is not a thread`)
+    }
+
+    const alreadyArchived = Boolean(ch.archived)
+    const wantLocked = Boolean(options?.locked)
+    const finalMessage = options?.message?.trim() ?? ''
+
+    if (alreadyArchived && options?.skipIfArchived) {
+      this.onThreadArchived?.(ch.id)
+      return {
+        threadId: ch.id,
+        alreadyArchived: true,
+        locked: Boolean(ch.locked),
+        sentMessageIds: [],
+      }
+    }
+
+    const sentMessageIds: string[] = []
+    if (finalMessage && (!alreadyArchived || !ch.locked)) {
+      const access = this.accessStore.load()
+      const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
+      const mode = access.chunkMode ?? 'newline'
+      const chunks = chunkText(finalMessage, limit, mode)
+      for (const chunk of chunks) {
+        const sent = await ch.send({ content: chunk })
+        if (sent?.id) {
+          this.noteSent(sent.id)
+          sentMessageIds.push(sent.id)
+        }
+      }
+    }
+
+    const needsEdit = !alreadyArchived || sentMessageIds.length > 0 || (wantLocked && !ch.locked)
+    if (needsEdit) {
+      try {
+        await ch.edit({
+          archived: true,
+          ...(wantLocked ? { locked: true } : {}),
+          ...(options?.reason ? { reason: options.reason } : {}),
+        })
+      } catch (err) {
+        const code = (err as { code?: unknown }).code
+        if (code === 50001 || code === 50013) {
+          throw new Error(
+            `${(err as Error).message} — check that the bot has Manage Threads permission in this channel`,
+          )
+        }
+        throw err
+      }
+    }
+
+    this.onThreadArchived?.(ch.id)
+    if (options?.caller) {
+      // Pass parentChannelId=null so only a session running directly inside this
+      // thread has its fallback reply suppressed (preventing accidental unarchive).
+      this.onReplySent?.(ch.id, null, options.caller)
+    }
+
+    return {
+      threadId: ch.id,
+      alreadyArchived,
+      locked: wantLocked || Boolean(ch.locked),
+      sentMessageIds,
+    }
+  }
+
+  private async toolArchiveThread(args: Record<string, unknown>, caller: ToolCaller) {
+    const threadId = String(args.thread_id ?? args.chat_id ?? '').trim()
+    if (!threadId) {
+      throw new Error('thread_id (or chat_id) is required')
+    }
+    const message = typeof args.message === 'string' ? args.message : undefined
+    const locked = typeof args.locked === 'boolean' ? args.locked : false
+    const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+
+    const res = await this.archiveThread(threadId, {
+      message,
+      locked,
+      reason,
+      caller,
+    })
+
+    if (res.alreadyArchived && res.sentMessageIds.length === 0 && !locked) {
+      return {
+        content: [{ type: 'text' as const, text: `thread ${res.threadId} is already archived` }],
+      }
+    }
+
+    const parts: string[] = [
+      res.locked
+        ? `thread ${res.threadId} archived and locked`
+        : `thread ${res.threadId} archived`,
+    ]
+    if (res.sentMessageIds.length > 0) {
+      parts.push(`final message sent (ids: ${res.sentMessageIds.join(', ')})`)
+    }
+    return { content: [{ type: 'text' as const, text: parts.join(' — ') }] }
+  }
+
+  private async toolWatchPr(args: Record<string, unknown>) {
+    if (!this.prWatchHandler) {
+      return {
+        content: [{ type: 'text' as const, text: 'GitHub PR watcher is disabled on this bridge' }],
+        isError: true,
+      }
+    }
+
+    const threadId = String(args.thread_id ?? args.chat_id ?? '').trim()
+    if (!threadId) {
+      throw new Error('thread_id (or chat_id) is required')
+    }
+    const ch = await this.fetchAllowedChannel(threadId)
+    if (!ch.isThread()) {
+      throw new Error(`channel ${threadId} is not a thread`)
+    }
+
+    const prUrl = typeof args.pr_url === 'string' ? args.pr_url.trim() : ''
+    const unwatch = args.unwatch === true
+    if (unwatch) {
+      const res = this.prWatchHandler.untrack(ch.id, prUrl || undefined)
+      return { content: [{ type: 'text' as const, text: res.message }] }
+    }
+
+    if (!prUrl) {
+      throw new Error('pr_url is required (e.g. https://github.com/owner/repo/pull/123)')
+    }
+    const res = this.prWatchHandler.trackFromUrl(ch.id, prUrl, {
+      parentChannelId: ch.parentId,
+      source: 'explicit',
+    })
+    return {
+      content: [{ type: 'text' as const, text: res.message }],
+      ...(res.tracked ? {} : { isError: true }),
+    }
   }
 }

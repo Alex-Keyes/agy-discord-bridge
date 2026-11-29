@@ -39,6 +39,10 @@ function makeRuntime(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     autoDownloadAttachments: false,
     streamLog: false,
     showThinking: false,
+    prWatchEnabled: false,
+    prWatchIntervalMs: 60_000,
+    prWatchArchiveOnClose: false,
+    ghBin: 'gh',
     ...overrides,
   }
 }
