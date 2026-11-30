@@ -4,6 +4,7 @@ import {
   type Attachment,
   type Client,
   type Emoji,
+  type Guild,
   type TextBasedChannel,
 } from 'discord.js'
 import { mkdirSync, statSync, writeFileSync } from 'fs'
@@ -11,6 +12,7 @@ import { join } from 'path'
 import { chunkText } from './chunk.ts'
 import {
   type AccessStore,
+  type GroupPolicy,
   MAX_ATTACHMENT_BYTES,
   MAX_CHUNK_LIMIT,
   assertSendable,
@@ -19,8 +21,20 @@ import {
 } from './config.ts'
 
 const MAX_EMOJIS_LISTED = 200
+const MAX_CHANNELS_LISTED = 200
 const RECENT_SENT_CAP = 200
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+const LISTABLE_CHANNEL_TYPES = new Map<ChannelType, string>([
+  [ChannelType.GuildText, 'text'],
+  [ChannelType.GuildAnnouncement, 'announcement'],
+  [ChannelType.GuildForum, 'forum'],
+])
+
+function formatGroupAllowlistStatus(policy: GroupPolicy | undefined): string {
+  if (!policy) return 'not allowlisted'
+  if (policy.responseMode === 'dynamic') return 'allowlisted: dynamic'
+  return policy.requireMention ? 'allowlisted: mention' : 'allowlisted: always'
+}
 
 export type ToolCaller =
   | { kind: 'coordinator' }
@@ -136,6 +150,36 @@ export const DISCORD_TOOL_DEFINITIONS: DiscordToolDefinition[] = [
         },
       },
       required: ['chat_id'],
+    },
+  },
+  {
+    name: 'list_channels',
+    description:
+      'List visible text, announcement, and forum channels in a server with their IDs, #names, types, categories, and allowlist status. Pass chat_id (a server channel, thread, or DM) or guild_id; if both are omitted, lists channels across all servers that have an allowlisted channel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat_id: {
+          type: 'string',
+          description:
+            'Optional allowlisted channel, thread, or DM ID. A server channel/thread scopes to that server; a DM lists servers with an opted-in channel.',
+        },
+        guild_id: {
+          type: 'string',
+          description:
+            'Optional Discord server (guild) ID to narrow results to a specific allowlisted server.',
+        },
+        query: {
+          type: 'string',
+          description:
+            'Only channels whose name, category name, or ID matches this text (case-insensitive).',
+        },
+        allowlisted_only: {
+          type: 'boolean',
+          description:
+            'If true, only include channels opted into the bridge allowlist (default: false).',
+        },
+      },
     },
   },
   {
@@ -467,6 +511,8 @@ export class DiscordToolbox {
           return await this.toolReact(args)
         case 'list_emojis':
           return await this.toolListEmojis(args)
+        case 'list_channels':
+          return await this.toolListChannels(args)
         case 'edit_message':
           return await this.toolEditMessage(args)
         case 'download_attachment':
@@ -767,6 +813,216 @@ export class DiscordToolbox {
     if (failed.length > 0) {
       lines.push(`(partial list — could not fetch emoji of ${failed.join(', ')})`)
     }
+    return { content: [{ type: 'text' as const, text: lines.join('\n') }] }
+  }
+
+  private async resolveAllowedGuilds(groupChannelIds: string[]): Promise<Guild[]> {
+    const channels = await Promise.all(
+      groupChannelIds.map(id => this.client.channels.fetch(id).catch(() => null)),
+    )
+    const byId = new Map<string, Guild>()
+    for (const c of channels) {
+      if (c && 'guild' in c && c.guild) {
+        byId.set(c.guild.id, c.guild)
+      }
+    }
+    return [...byId.values()].sort(
+      (a, b) => (a.name ?? '').localeCompare(b.name ?? '') || a.id.localeCompare(b.id),
+    )
+  }
+
+  private async toolListChannels(args: Record<string, unknown>) {
+    const access = this.accessStore.load()
+    if (access.dmPolicy === 'disabled') {
+      throw new Error('Discord access is currently disabled')
+    }
+
+    const chatId = args.chat_id != null ? String(args.chat_id).trim() : ''
+    const guildId = args.guild_id != null ? String(args.guild_id).trim() : ''
+    const query =
+      args.query != null ? String(args.query).trim().replace(/^#/, '').toLowerCase() : ''
+    const allowlistedOnly = args.allowlisted_only === true
+
+    let targetGuilds: Guild[]
+    if (chatId) {
+      const ch = await this.fetchAllowedChannel(chatId)
+      if (ch.type === ChannelType.DM) {
+        const allowed = await this.resolveAllowedGuilds(Object.keys(access.groups))
+        if (guildId) {
+          const match = allowed.find(g => g.id === guildId)
+          if (!match) {
+            throw new Error(
+              `guild ${guildId} has no allowlisted channels (or was not found) — add a channel via bun run access or /discord:access`,
+            )
+          }
+          targetGuilds = [match]
+        } else {
+          targetGuilds = allowed
+        }
+      } else {
+        const guild = 'guild' in ch ? ch.guild : null
+        if (!guild) {
+          throw new Error(`channel ${chatId} is not in a server`)
+        }
+        if (guildId && guild.id !== guildId) {
+          throw new Error(`chat_id ${chatId} belongs to server ${guild.id}, not ${guildId}`)
+        }
+        targetGuilds = [guild]
+      }
+    } else {
+      const allowed = await this.resolveAllowedGuilds(Object.keys(access.groups))
+      if (guildId) {
+        const match = allowed.find(g => g.id === guildId)
+        if (!match) {
+          throw new Error(
+            `guild ${guildId} has no allowlisted channels (or was not found) — add a channel via bun run access or /discord:access`,
+          )
+        }
+        targetGuilds = [match]
+      } else {
+        targetGuilds = allowed
+      }
+    }
+
+    if (targetGuilds.length === 0) {
+      return {
+        content: [{ type: 'text' as const, text: '(no servers with allowlisted channels found)' }],
+      }
+    }
+
+    interface ListedChannelEntry {
+      guildId: string
+      guildName: string
+      id: string
+      name: string
+      typeLabel: string
+      categoryName: string | null
+      categoryPosition: number
+      channelPosition: number
+      status: string
+    }
+
+    const entries: ListedChannelEntry[] = []
+    const failed: string[] = []
+
+    for (const guild of targetGuilds) {
+      try {
+        const fetched = await guild.channels.fetch()
+        const categories = new Map<string, { name: string; position: number }>()
+        for (const ch of fetched.values()) {
+          if (!ch) continue
+          if (ch.type === ChannelType.GuildCategory) {
+            const rawPos =
+              'rawPosition' in ch && typeof ch.rawPosition === 'number' ? ch.rawPosition : 0
+            categories.set(ch.id, { name: ch.name, position: rawPos })
+          }
+        }
+
+        const botTarget = guild.members?.me ?? this.client.user
+        const guildEntries: ListedChannelEntry[] = []
+        for (const ch of fetched.values()) {
+          if (!ch) continue
+          const typeLabel = LISTABLE_CHANNEL_TYPES.get(ch.type)
+          if (!typeLabel) continue
+
+          if (botTarget && typeof ch.permissionsFor === 'function') {
+            const perms = ch.permissionsFor(botTarget)
+            if (perms && !perms.has(PermissionFlagsBits.ViewChannel)) {
+              continue
+            }
+          }
+
+          const policy = Object.prototype.hasOwnProperty.call(access.groups, ch.id)
+            ? access.groups[ch.id]
+            : undefined
+          if (allowlistedOnly && !policy) continue
+
+          const parentCat = ch.parentId ? categories.get(ch.parentId) : undefined
+          const categoryName = parentCat?.name ?? ch.parent?.name ?? null
+          const categoryPosition =
+            parentCat?.position ?? (ch.parentId ? Number.MAX_SAFE_INTEGER : -1)
+          const channelPosition =
+            'rawPosition' in ch && typeof ch.rawPosition === 'number' ? ch.rawPosition : 0
+
+          if (query) {
+            const nameMatch = ch.name.toLowerCase().includes(query)
+            const catMatch = categoryName ? categoryName.toLowerCase().includes(query) : false
+            const idMatch = ch.id === query
+            if (!nameMatch && !catMatch && !idMatch) continue
+          }
+
+          guildEntries.push({
+            guildId: guild.id,
+            guildName: guild.name ?? guild.id,
+            id: ch.id,
+            name: ch.name,
+            typeLabel,
+            categoryName,
+            categoryPosition,
+            channelPosition,
+            status: formatGroupAllowlistStatus(policy),
+          })
+        }
+
+        guildEntries.sort(
+          (a, b) =>
+            a.categoryPosition - b.categoryPosition ||
+            (a.categoryName ?? '').localeCompare(b.categoryName ?? '') ||
+            a.channelPosition - b.channelPosition ||
+            a.name.localeCompare(b.name) ||
+            a.id.localeCompare(b.id),
+        )
+        entries.push(...guildEntries)
+      } catch (err) {
+        failed.push(`server ${guild.id} (${(err as Error).message})`)
+      }
+    }
+
+    if (failed.length === targetGuilds.length) {
+      throw new Error(`could not fetch channels of ${failed.join(', ')}`)
+    }
+
+    const lines: string[] = []
+    const visible = entries.slice(0, MAX_CHANNELS_LISTED)
+    let currentGuildId: string | null = null
+    for (const entry of visible) {
+      if (entry.guildId !== currentGuildId) {
+        if (lines.length > 0) lines.push('')
+        lines.push(`Server: ${entry.guildName} (guild_id: ${entry.guildId})`)
+        currentGuildId = entry.guildId
+      }
+      const meta = [
+        `id: ${entry.id}`,
+        `type: ${entry.typeLabel}`,
+        ...(entry.categoryName ? [`category: ${entry.categoryName}`] : []),
+        entry.status,
+      ].join(', ')
+      lines.push(`- #${entry.name} (${meta})`)
+    }
+
+    if (entries.length === 0) {
+      if (query) {
+        lines.push(
+          allowlistedOnly
+            ? `(no allowlisted channels match "${query}")`
+            : `(no channels match "${query}")`,
+        )
+      } else {
+        lines.push(
+          allowlistedOnly
+            ? '(no allowlisted text, announcement, or forum channels found)'
+            : '(no visible text, announcement, or forum channels found)',
+        )
+      }
+    }
+
+    if (entries.length > MAX_CHANNELS_LISTED) {
+      lines.push(`(showing ${MAX_CHANNELS_LISTED} of ${entries.length} — pass query to narrow)`)
+    }
+    if (failed.length > 0) {
+      lines.push(`(partial list — could not fetch channels of ${failed.join(', ')})`)
+    }
+
     return { content: [{ type: 'text' as const, text: lines.join('\n') }] }
   }
 

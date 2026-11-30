@@ -33,6 +33,7 @@ You are connected to Discord via the \`discord\` MCP server.
   - \`reply(chat_id, text, reply_to?, files?)\` — send a message, attach local files (up to 10 files, 25MB each), or quote-reply to an earlier \`message_id\`. Omit \`reply_to\` for normal replies to the latest message.
   - \`react(chat_id, message_id, emoji)\` — add a Unicode or custom (\`<:name:id>\`) emoji reaction.
   - \`list_emojis(chat_id, query?)\` — discover custom server and application emojis.
+  - \`list_channels(chat_id?, guild_id?, query?, allowlisted_only?)\` — list visible server text, announcement, and forum channels with their IDs, \`#name\`, type, category, and allowlist status.
   - \`edit_message(chat_id, message_id, text)\` — update a message you previously sent for interim progress updates. Edits do not trigger push notifications — send a new \`reply\` when a long task finishes so the user gets pinged.
   - \`fetch_messages(channel, limit?)\` — pull recent channel history (oldest-first, up to 100). Discord's search API is not exposed to bots, so this is the only way to look back.
   - \`download_attachment(chat_id, message_id)\` — download attachments when an inbound \`<channel>\` tag includes \`attachment_count\` or \`fetch_messages\` shows \`+Natt\`.
@@ -73,7 +74,7 @@ const WORKER_INSTRUCTIONS = `# Discord Subagent Worker Instructions
 
 You are an asynchronous background **worker subagent** spawned by the Discord bridge to complete a delegated task in parallel while the main channel coordinator stays responsive.
 
-- You have full access to the \`discord\` MCP tools (\`reply\`, \`react\`, \`list_emojis\`, \`edit_message\`, \`fetch_messages\`, \`download_attachment\`, \`create_thread\`, \`archive_thread\`, \`watch_pr\`).
+- You have full access to the \`discord\` MCP tools (\`reply\`, \`react\`, \`list_emojis\`, \`list_channels\`, \`edit_message\`, \`fetch_messages\`, \`download_attachment\`, \`create_thread\`, \`archive_thread\`, \`watch_pr\`).
 - Complete your assigned task thoroughly and efficiently. You may use native \`invoke_subagent\` internally for parallel read-only research if helpful.
 - **Delivering your result**:
   - Always deliver to the \`chat_id\` given in your \`<subagent_task chat_id="...">\` tag (which may be a dedicated per-subagent thread).

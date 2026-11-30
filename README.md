@@ -2,7 +2,7 @@
 
 A full-featured Discord channel bridge and MCP toolkit for **Google Antigravity CLI (`agy`)**, built for feature parity with Claude Code's official Discord connector.
 
-When a message arrives on Discord, the bridge gates it against your allowlist, forwards it into a persistent multi-turn `agy` session (`--input-format stream-json --output-format stream-json`), and automatically attaches an in-process **Streamable HTTP MCP server** giving Antigravity native Discord tools (`reply`, `react`, `list_emojis`, `edit_message`, `fetch_messages`, `download_attachment`, `create_thread`, `archive_thread`, `watch_pr`).
+When a message arrives on Discord, the bridge gates it against your allowlist, forwards it into a persistent multi-turn `agy` session (`--input-format stream-json --output-format stream-json`), and automatically attaches an in-process **Streamable HTTP MCP server** giving Antigravity native Discord tools (`reply`, `react`, `list_emojis`, `list_channels`, `edit_message`, `fetch_messages`, `download_attachment`, `create_thread`, `archive_thread`, `watch_pr`).
 
 ## Features
 
@@ -10,6 +10,7 @@ When a message arrives on Discord, the bridge gates it against your allowlist, f
   - `reply` (auto-chunked, optional `reply_to`, up to 10 file attachments × 25MB with state-exfiltration protection)
   - `react` (Unicode & custom `<:name:id>` emoji)
   - `list_emojis` (server + application custom emoji discovery, role/availability filtering, query filter)
+  - `list_channels` (visible server text/announcement/forum channel discovery with IDs, `#name`, type, category, allowlist status, and `query`/`allowlisted_only` filters)
   - `edit_message` (live progress updates)
   - `fetch_messages` (oldest-first history lookback up to 100 messages with `+Natt` markers)
   - `download_attachment` (on-demand download to local inbox)
@@ -103,6 +104,7 @@ See **[ACCESS.md](./ACCESS.md)** for full access control, mention regexes, and d
 | `reply` | Send a message to an allowlisted chat. Supports `reply_to` threading and `files` (up to 10 files, 25MB each). Auto-chunks under 2,000 chars. |
 | `react` | Add a Unicode or custom (`<:name:id>`) emoji reaction to a message. |
 | `list_emojis` | List available custom server and application emoji in `<:name:id>` form (supports `query`, capped at 200). |
+| `list_channels` | List visible server text, announcement, and forum channels with IDs, `#name`, type, category, and allowlist status (supports `chat_id`, `guild_id`, `query`, `allowlisted_only`, capped at 200). |
 | `edit_message` | Edit a message previously sent by the bot (useful for live progress updates). |
 | `fetch_messages` | Fetch recent channel history oldest-first (up to 100 messages) with IDs and `+Natt` attachment markers. |
 | `download_attachment` | Download attachments from a message ID into `~/.agy-discord/inbox/` and return local paths. |
