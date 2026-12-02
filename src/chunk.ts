@@ -51,7 +51,30 @@ export function chunkMarkdown(text: string, limit = MAX_CHUNK_LIMIT): string[] {
       break
     }
 
-    const splitAt = findSplitPoint(remaining, budget)
+    let splitAt = findSplitPoint(remaining, budget, openFence !== null)
+
+    if (openFence === null) {
+      const unclosed = findUnclosedFenceStart(remaining.slice(0, splitAt))
+      if (unclosed) {
+        if (unclosed.start > 0) {
+          const blockEnd = findFenceBlockEnd(remaining, unclosed.start)
+          const blockLen = blockEnd - unclosed.start
+          const afterOpeningFence = remaining.slice(unclosed.start, splitAt).trimEnd()
+          const hasBodyLines = afterOpeningFence.includes('\n')
+          if (blockLen <= maxLen || !hasBodyLines) {
+            splitAt = unclosed.start
+          }
+        } else {
+          // Splitting inside a huge code block that starts at index 0: prefer a newline
+          // boundary after at least one body line so we don't split a table row mid-line.
+          const nl = remaining.lastIndexOf('\n', budget)
+          if (nl > unclosed.fence.length) {
+            splitAt = nl
+          }
+        }
+      }
+    }
+
     let piece = remaining.slice(0, splitAt).trimEnd()
     if (!piece) {
       piece = remaining.slice(0, budget)
@@ -67,19 +90,33 @@ export function chunkMarkdown(text: string, limit = MAX_CHUNK_LIMIT): string[] {
 
     chunks.push(prefix + piece)
     openFence = nextOpenFence
+
+    if (openFence !== null) {
+      const closingMatch = remaining.match(/^```[ \t]*(?:\n+|$)/)
+      if (closingMatch) {
+        remaining = remaining.slice(closingMatch[0].length)
+        openFence = null
+      }
+    }
   }
 
   return chunks
 }
 
-function findSplitPoint(text: string, maxLen: number): number {
+const FENCE_OPEN_RE = /^```([a-zA-Z0-9_+-]*)\s*$/
+const FENCE_CLOSE_RE = /^```\s*$/
+
+function findSplitPoint(text: string, maxLen: number, insideCodeBlock: boolean): number {
   const minPreferred = Math.floor(maxLen * 0.5)
 
-  const para = text.lastIndexOf('\n\n', maxLen)
-  if (para >= minPreferred) return para
+  if (!insideCodeBlock) {
+    const para = text.lastIndexOf('\n\n', maxLen)
+    if (para >= minPreferred) return para
+  }
 
   const newline = text.lastIndexOf('\n', maxLen)
   if (newline >= minPreferred) return newline
+  if (insideCodeBlock && newline > 0) return newline
 
   const space = text.lastIndexOf(' ', maxLen)
   if (space >= minPreferred) return space
@@ -87,12 +124,57 @@ function findSplitPoint(text: string, maxLen: number): number {
   return maxLen
 }
 
+function findUnclosedFenceStart(segment: string): { start: number; fence: string } | null {
+  let openFence: string | null = null
+  let openStart = -1
+  let offset = 0
+  const lines = segment.split('\n')
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (openFence === null) {
+      if (FENCE_OPEN_RE.test(line)) {
+        openFence = line.trim()
+        openStart = offset
+      }
+    } else if (FENCE_CLOSE_RE.test(line)) {
+      openFence = null
+      openStart = -1
+    }
+    offset += line.length + 1
+  }
+
+  return openFence !== null ? { start: openStart, fence: openFence } : null
+}
+
+function findFenceBlockEnd(text: string, fenceStart: number): number {
+  const firstNl = text.indexOf('\n', fenceStart)
+  if (firstNl === -1) return text.length
+
+  let pos = firstNl + 1
+  while (pos <= text.length) {
+    const nextNl = text.indexOf('\n', pos)
+    const lineEnd = nextNl === -1 ? text.length : nextNl
+    const line = text.slice(pos, lineEnd)
+    if (FENCE_CLOSE_RE.test(line)) {
+      return lineEnd
+    }
+    if (nextNl === -1) break
+    pos = nextNl + 1
+  }
+  return text.length
+}
+
 function computeOpenFence(initialFence: string | null, segment: string): string | null {
   let fence = initialFence
   for (const line of segment.split('\n')) {
-    const match = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/)
-    if (!match) continue
-    fence = fence === null ? match[0].trim() : null
+    if (fence === null) {
+      if (FENCE_OPEN_RE.test(line)) {
+        fence = line.trim()
+      }
+    } else if (FENCE_CLOSE_RE.test(line)) {
+      fence = null
+    }
   }
   return fence
 }

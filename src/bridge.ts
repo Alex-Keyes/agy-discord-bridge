@@ -19,6 +19,7 @@ import {
   isAuthRequiredError,
 } from './auth-guard.ts'
 import { chunkText } from './chunk.ts'
+import { formatMarkdownTables } from './markdown-table.ts'
 import {
   type AccessConfig,
   AccessStore,
@@ -223,7 +224,8 @@ async function sendTextToChannel(
   const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
   const mode = access.chunkMode ?? 'newline'
   const replyMode = access.replyToMode ?? 'first'
-  const chunks = chunkText(text, limit, mode)
+  const formattedText = formatMarkdownTables(text)
+  const chunks = chunkText(formattedText, limit, mode)
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i]!
@@ -584,7 +586,8 @@ async function sendFallbackReply(msg: Message, text: string, access: AccessConfi
   const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
   const mode = access.chunkMode ?? 'newline'
   const replyMode = access.replyToMode ?? 'first'
-  const chunks = chunkText(text, limit, mode)
+  const formattedText = formatMarkdownTables(text)
+  const chunks = chunkText(formattedText, limit, mode)
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i]!

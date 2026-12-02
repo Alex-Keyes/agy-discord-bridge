@@ -10,6 +10,7 @@ import {
 import { mkdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { chunkText } from './chunk.ts'
+import { formatMarkdownTables } from './markdown-table.ts'
 import {
   type AccessStore,
   type GroupPolicy,
@@ -696,7 +697,8 @@ export class DiscordToolbox {
     const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
     const mode = access.chunkMode ?? 'newline'
     const replyMode = access.replyToMode ?? 'first'
-    const chunks = chunkText(text, limit, mode)
+    const formattedText = formatMarkdownTables(text)
+    const chunks = chunkText(formattedText, limit, mode)
     const sentIds: string[] = []
 
     try {
@@ -1030,7 +1032,8 @@ export class DiscordToolbox {
     const ch = await this.fetchAllowedChannel(String(args.chat_id ?? ''))
     const msg = await ch.messages.fetch(String(args.message_id ?? ''))
     const nextText = String(args.text ?? '')
-    const edited = await msg.edit(nextText)
+    const formattedText = formatMarkdownTables(nextText)
+    const edited = await msg.edit(formattedText)
     if (ch.isThread()) {
       this.onThreadMessage?.(ch.id, ch.parentId, nextText)
     }
@@ -1157,7 +1160,8 @@ export class DiscordToolbox {
       const access = this.accessStore.load()
       const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
       const mode = access.chunkMode ?? 'newline'
-      const chunks = chunkText(finalMessage, limit, mode)
+      const formattedFinalMessage = formatMarkdownTables(finalMessage)
+      const chunks = chunkText(formattedFinalMessage, limit, mode)
       for (const chunk of chunks) {
         const sent = await ch.send({ content: chunk })
         if (sent?.id) {
