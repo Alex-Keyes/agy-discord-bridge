@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  cleanAgentResponse,
   evaluateGroupPolicy,
   isNoReply,
   needsMentionCheck,
@@ -16,6 +17,14 @@ describe('NO_REPLY sentinel detection', () => {
     expect(isNoReply('**NO_REPLY**')).toBe(true)
     expect(isNoReply('<NO_REPLY>')).toBe(true)
     expect(isNoReply('NO_REPLY.')).toBe(true)
+    expect(isNoReply('NO_REPLY\nNO_REPLY\n')).toBe(true)
+  })
+
+  test('cleanAgentResponse strips standalone NO_REPLY lines when mixed with real text', () => {
+    expect(cleanAgentResponse('NO_REPLY\nNO_REPLY\n**Cluster is live!**')).toBe('**Cluster is live!**')
+    expect(cleanAgentResponse('NO_REPLY')).toBe('NO_REPLY')
+    expect(cleanAgentResponse('NO_REPLY\nNO_REPLY')).toBe('NO_REPLY\nNO_REPLY')
+    expect(cleanAgentResponse('I configured NO_REPLY support.')).toBe('I configured NO_REPLY support.')
   })
 
   test('does not match empty strings or normal sentences containing NO_REPLY', () => {

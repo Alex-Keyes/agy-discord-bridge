@@ -1,3 +1,4 @@
+import type { ChatSessionStatus } from './agy-session.ts'
 import type { SubagentManager, SubagentRecord } from './subagent-manager.ts'
 
 export interface DiscordStatusBoardDeps {
@@ -38,6 +39,71 @@ function truncateLine(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, ' ').trim()
   if (clean.length <= maxLen) return clean
   return clean.slice(0, maxLen - 1) + '…'
+}
+
+export function formatBusySessionNotice(
+  status: Pick<
+    ChatSessionStatus,
+    'activeTurnStartedAt' | 'lastActivityAt' | 'currentActivity' | 'queued'
+  >,
+  queuePosition: number,
+  nowMs = Date.now(),
+): string {
+  const details: string[] = []
+  if (status.activeTurnStartedAt) {
+    details.push(`\`${formatDurationShort((nowMs - status.activeTurnStartedAt) / 1000)}\``)
+  }
+  if (status.lastActivityAt) {
+    const idleSec = Math.max(0, Math.round((nowMs - status.lastActivityAt) / 1000))
+    if (idleSec >= 10) {
+      details.push(`last activity \`${formatDurationShort(idleSec)}\` ago`)
+    }
+  }
+  const meta = details.length > 0 ? ` (${details.join(', ')})` : ''
+  const activity = status.currentActivity
+    ? ` — \`${truncateLine(status.currentActivity, 72)}\``
+    : ''
+  const pos = queuePosition > 1 ? ` (#${queuePosition} in queue)` : ''
+  return (
+    `⏳ Still working on the previous turn${meta}${activity}.\n` +
+    `Your message is queued${pos} and will run next — send \`!agy stop\` to interrupt now.`
+  )
+}
+
+export function formatBusyThreadWorkerNotice(
+  worker: Pick<
+    SubagentRecord,
+    'id' | 'role' | 'status' | 'startedAt' | 'lastActivityAt' | 'toolCount' | 'currentActivity'
+  >,
+  nowMs = Date.now(),
+): string {
+  if (worker.status === 'queued') {
+    return (
+      `🕒 **${worker.role}** (\`${worker.id}\`) is queued to start in this thread.\n` +
+      `Your message is queued to run right after it finishes — send \`!agy stop\` to cancel it now.`
+    )
+  }
+  const details: string[] = []
+  if (worker.startedAt) {
+    details.push(`\`${formatDurationShort((nowMs - worker.startedAt) / 1000)}\``)
+  }
+  if (worker.toolCount > 0) {
+    details.push(`${worker.toolCount} tool${worker.toolCount === 1 ? '' : 's'}`)
+  }
+  if (worker.lastActivityAt) {
+    const idleSec = Math.max(0, Math.round((nowMs - worker.lastActivityAt) / 1000))
+    if (idleSec >= 10) {
+      details.push(`last activity \`${formatDurationShort(idleSec)}\` ago`)
+    }
+  }
+  const meta = details.length > 0 ? ` (${details.join(', ')})` : ''
+  const activity = worker.currentActivity
+    ? ` — \`${truncateLine(worker.currentActivity, 72)}\``
+    : ''
+  return (
+    `⏳ **${worker.role}** (\`${worker.id}\`) is currently working in this thread${meta}${activity}.\n` +
+    `Your message is queued to run right after it finishes — send \`!agy stop\` to interrupt it now.`
+  )
 }
 
 export function formatDiscordStatusBoard(params: {

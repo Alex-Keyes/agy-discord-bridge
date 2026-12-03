@@ -13,7 +13,7 @@ import type {
   SubagentSpawnResult,
   SubagentToolHandler,
 } from './discord-tools.ts'
-import { shouldSuppressFallbackReply } from './response-policy.ts'
+import { cleanAgentResponse, shouldSuppressFallbackReply } from './response-policy.ts'
 import {
   type AgyStepUpdate,
   type AgyUsage,
@@ -106,6 +106,7 @@ export interface SubagentManagerDeps {
   }
   deliverText(chatId: string, text: string, replyTo?: string): Promise<void>
   deliverError(chatId: string, text: string, replyTo?: string): Promise<void>
+  deliverNotice?(chatId: string, text: string): Promise<void>
   startTyping?(chatId: string): () => void
   onAuthRequired?(chatId: string, err: AgyAuthRequiredError): void
   onAuthRecovered?(): void
@@ -204,6 +205,10 @@ export function buildWorkerPrompt(record: SubagentRecord): string {
   ].join('\n')
 }
 
+export function formatThreadStartAck(record: Pick<SubagentRecord, 'id' | 'role'>): string {
+  return `🚀 **${record.role}** (\`${record.id}\`) started working on this task…`
+}
+
 export function formatCompletedUpdatesBlock(updates: CompletedSubagentUpdate[]): string {
   if (updates.length === 0) return ''
   const lines = updates.map(u => {
@@ -226,6 +231,7 @@ export class SubagentManager implements SubagentToolHandler {
   private readonly pendingUpdatesByChat = new Map<string, CompletedSubagentUpdate[]>()
   private readonly inFlightDeliveries = new Set<Promise<void>>()
   private readonly idleWaiters: Array<() => void> = []
+  private readonly threadWaiters = new Map<string, Array<(outcome: 'completed' | 'cancelled') => void>>()
 
   constructor(deps: SubagentManagerDeps) {
     this.deps = deps
@@ -304,13 +310,47 @@ export class SubagentManager implements SubagentToolHandler {
     }
   }
 
+  private matchesChat(r: SubagentRecord, chatId?: string): boolean {
+    if (!chatId) return true
+    return r.chatId === chatId || r.threadId === chatId || r.deliveryChatId === chatId
+  }
+
+  getActiveForThread(threadId: string): {
+    running: SubagentRecord[]
+    queued: SubagentRecord[]
+  } {
+    return {
+      running: [...this.active.values()]
+        .map(w => w.record)
+        .filter(r => r.threadId === threadId),
+      queued: this.queue.filter(r => r.threadId === threadId),
+    }
+  }
+
+  /**
+   * Waits until all dedicated-thread workers (`record.threadId === threadId`)
+   * have finished (after `onWorkerCompleted` has seeded the thread's conversation).
+   * Resolves with `'cancelled'` if any of those workers was cancelled.
+   */
+  waitForThreadWorkers(threadId: string): Promise<'completed' | 'cancelled'> {
+    const { running, queued } = this.getActiveForThread(threadId)
+    if (running.length === 0 && queued.length === 0) {
+      return Promise.resolve('completed')
+    }
+    return new Promise(resolve => {
+      const list = this.threadWaiters.get(threadId) ?? []
+      list.push(resolve)
+      this.threadWaiters.set(threadId, list)
+    })
+  }
+
   getSummary(chatId?: string): {
     running: SubagentRecord[]
     queued: SubagentRecord[]
     recent: SubagentRecord[]
     maxConcurrent: number
   } {
-    const matches = (r: SubagentRecord) => !chatId || r.chatId === chatId
+    const matches = (r: SubagentRecord) => this.matchesChat(r, chatId)
     return {
       running: [...this.active.values()].map(w => w.record).filter(matches),
       queued: this.queue.filter(matches),
@@ -375,6 +415,9 @@ export class SubagentManager implements SubagentToolHandler {
         record.currentActivity = undefined
         record.summary = 'Cancelled while queued'
         this.recordCompletion(record)
+        if (record.threadId) {
+          this.notifyThreadWaitersIfIdle(record.threadId, 'cancelled')
+        }
         this.deps.onStateChange?.(record.chatId)
         this.notifyIdleIfNeeded()
       }
@@ -392,8 +435,12 @@ export class SubagentManager implements SubagentToolHandler {
 
   cancelForChat(chatId: string): number {
     let count = 0
+    const affectedChats = new Set<string>()
+    const affectedThreads = new Set<string>()
+
     for (let i = this.queue.length - 1; i >= 0; i--) {
-      if (this.queue[i]!.chatId === chatId) {
+      const candidate = this.queue[i]!
+      if (this.matchesChat(candidate, chatId)) {
         const [record] = this.queue.splice(i, 1)
         if (record) {
           record.status = 'cancelled'
@@ -401,20 +448,31 @@ export class SubagentManager implements SubagentToolHandler {
           record.currentActivity = undefined
           record.summary = 'Cancelled by chat command'
           this.recordCompletion(record)
+          affectedChats.add(record.chatId)
+          if (record.threadId) affectedThreads.add(record.threadId)
           count++
         }
       }
     }
 
     for (const worker of [...this.active.values()]) {
-      if (worker.record.chatId === chatId) {
+      if (this.matchesChat(worker.record, chatId)) {
+        affectedChats.add(worker.record.chatId)
+        if (worker.record.threadId) affectedThreads.add(worker.record.threadId)
         this.finishWorker(worker, 'cancelled', { summary: 'Cancelled by chat command' })
         count++
       }
     }
 
+    for (const tid of affectedThreads) {
+      this.notifyThreadWaitersIfIdle(tid, 'cancelled')
+    }
+
     if (count > 0) {
-      this.deps.onStateChange?.(chatId)
+      affectedChats.add(chatId)
+      for (const affected of affectedChats) {
+        this.deps.onStateChange?.(affected)
+      }
     }
     this.notifyIdleIfNeeded()
     return count
@@ -446,6 +504,10 @@ export class SubagentManager implements SubagentToolHandler {
       this.cleanupWorkerProcess(worker)
       this.active.delete(worker.record.id)
     }
+    for (const [threadId, waiters] of this.threadWaiters.entries()) {
+      this.threadWaiters.delete(threadId)
+      for (const resolve of waiters) resolve('cancelled')
+    }
     this.notifyIdleIfNeeded()
   }
 
@@ -473,6 +535,9 @@ export class SubagentManager implements SubagentToolHandler {
       record.currentActivity = undefined
       record.error = errMsg
       this.recordCompletion(record)
+      if (record.threadId) {
+        this.notifyThreadWaitersIfIdle(record.threadId, 'completed')
+      }
       this.deps.onStateChange?.(record.chatId)
       void this.deps
         .deliverError(
@@ -509,6 +574,9 @@ export class SubagentManager implements SubagentToolHandler {
       record.currentActivity = undefined
       record.error = errMsg
       this.recordCompletion(record)
+      if (record.threadId) {
+        this.notifyThreadWaitersIfIdle(record.threadId, 'completed')
+      }
       this.deps.onStateChange?.(record.chatId)
       void this.deps
         .deliverError(
@@ -574,6 +642,19 @@ export class SubagentManager implements SubagentToolHandler {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
       this.finishWorker(worker, 'failed', { error: errMsg, notifyDiscord: true })
+      return
+    }
+
+    if (record.threadId) {
+      const ack = formatThreadStartAck(record)
+      const sendAck = this.deps.deliverNotice
+        ? this.deps.deliverNotice(record.threadId, ack)
+        : this.deps.deliverText(record.threadId, ack)
+      this.trackDelivery(
+        sendAck.catch(err => {
+          console.error(`[subagent:${record.id}] thread start ack failed:`, err)
+        }),
+      )
     }
   }
 
@@ -709,7 +790,7 @@ export class SubagentManager implements SubagentToolHandler {
       }
 
       const status = res?.status ?? 'UNKNOWN'
-      const text = (res?.response ?? worker.textBuffer ?? '').trim()
+      const text = cleanAgentResponse(res?.response ?? worker.textBuffer ?? '')
 
       if (status !== 'SUCCESS' && !text && !worker.record.repliedViaTool) {
         const rawErr = res?.error || `agy returned status ${status}`
@@ -829,6 +910,12 @@ export class SubagentManager implements SubagentToolHandler {
     }
 
     this.deps.onWorkerCompleted?.(worker.record)
+    if (worker.record.threadId) {
+      this.notifyThreadWaitersIfIdle(
+        worker.record.threadId,
+        outcome === 'cancelled' ? 'cancelled' : 'completed',
+      )
+    }
     this.deps.onStateChange?.(worker.record.chatId)
     this.pumpQueue()
   }
@@ -944,6 +1031,20 @@ export class SubagentManager implements SubagentToolHandler {
         updates.shift()
       }
       this.pendingUpdatesByChat.set(record.chatId, updates)
+    }
+  }
+
+  private notifyThreadWaitersIfIdle(
+    threadId: string,
+    outcome: 'completed' | 'cancelled',
+  ): void {
+    const waiters = this.threadWaiters.get(threadId)
+    if (!waiters || waiters.length === 0) return
+    const { running, queued } = this.getActiveForThread(threadId)
+    if (running.length > 0 || queued.length > 0) return
+    this.threadWaiters.delete(threadId)
+    for (const resolve of waiters) {
+      resolve(outcome)
     }
   }
 

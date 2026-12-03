@@ -36,6 +36,7 @@ function makeRuntime(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     maxSubagents: 2,
     subagentTimeoutMs: 0,
     subagentStallTimeoutMs: 10_000,
+    turnStallTimeoutMs: 10_000,
     subagentThreads: 'auto',
     discordLiveStatus: true,
     dashboardMode: 'off',

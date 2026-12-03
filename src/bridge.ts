@@ -33,7 +33,12 @@ import {
   pruneExpiredPending,
   safeAttachmentName,
 } from './config.ts'
-import { DiscordSubagentStatusBoard } from './discord-status.ts'
+import {
+  DiscordSubagentStatusBoard,
+  formatBusySessionNotice,
+  formatBusyThreadWorkerNotice,
+  formatDurationShort,
+} from './discord-status.ts'
 import { DiscordToolbox } from './discord-tools.ts'
 import { startDiscordMcpServer } from './mcp-server.ts'
 import {
@@ -66,7 +71,12 @@ const client = new Client({
 })
 
 const channelLabels = new Map<string, string>()
+const lastBusyNoticeAt = new Map<string, number>()
 const authAlerts = new AuthAlertTracker()
+
+const BUSY_NOTICE_IMMEDIATE_AGE_MS = 5_000
+const BUSY_NOTICE_DELAY_MS = 3_000
+const BUSY_NOTICE_COOLDOWN_MS = 15_000
 
 let sessions: AgySessionManager
 let subagents: SubagentManager
@@ -250,13 +260,36 @@ async function sendTextToChannel(
 function startChannelTyping(chatId: string): () => void {
   let stopped = false
   let timer: ReturnType<typeof setInterval> | null = null
+  let resolvedChannel: (TextBasedChannel & { send: Function; sendTyping: Function }) | null = null
+  let fetching = false
 
   const pulse = () => {
     if (stopped) return
-    const cached = client.channels.cache.get(chatId)
-    if (cached && cached.isTextBased() && isSendable(cached)) {
-      void cached.sendTyping().catch(() => {})
+    if (!resolvedChannel) {
+      const cached = client.channels.cache.get(chatId)
+      if (cached && cached.isTextBased() && isSendable(cached)) {
+        resolvedChannel = cached
+      } else if (!fetching) {
+        fetching = true
+        void client.channels
+          .fetch(chatId)
+          .then(ch => {
+            if (!stopped && ch && ch.isTextBased() && isSendable(ch)) {
+              resolvedChannel = ch
+              void ch.sendTyping().catch(() => {})
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            fetching = false
+          })
+        return
+      } else {
+        return
+      }
     }
+    if (!resolvedChannel) return
+    void resolvedChannel.sendTyping().catch(() => {})
   }
 
   pulse()
@@ -287,6 +320,12 @@ subagents = new SubagentManager({
   },
   deliverError: async (chatId, text, replyTo) => {
     await sendTextToChannel(chatId, text, accessStore.load(), replyTo)
+  },
+  deliverNotice: async (chatId, text) => {
+    const ch = await toolbox.fetchAllowedChannel(chatId)
+    if (!isSendable(ch)) return
+    const sent = await ch.send({ content: text, allowedMentions: { parse: [] } })
+    if (sent?.id) toolbox.noteSent(sent.id)
   },
   startTyping: chatId => startChannelTyping(chatId),
   onAuthRequired: notifyAuthRequired,
@@ -508,6 +547,7 @@ async function buildInboundPrompt(
     responseMode?: GroupResponseMode
     mentioned?: boolean
     subagentUpdatesBlock?: string
+    queueNote?: string
   },
 ): Promise<string> {
   const attrs: Array<[string, string]> = [
@@ -574,6 +614,10 @@ async function buildInboundPrompt(
     bodyLines.push('[Auto-downloaded attachments:]', ...downloadedNote)
   }
 
+  if (options?.queueNote) {
+    bodyLines.push(options.queueNote)
+  }
+
   bodyLines.push(cleanedText || (msg.attachments.size > 0 ? '(attachment)' : ''))
 
   const channelBlock = `<channel ${attrStr}>\n${bodyLines.join('\n')}\n</channel>`
@@ -638,9 +682,27 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
       const activity = r.currentActivity ? ` — \`${r.currentActivity.slice(0, 60)}\`` : ''
       return `  - \`${r.id}\` **${r.role}** (${elapsed}s, ${r.toolCount} tools)${thread}${activity}`
     })
+    const busyDetails = st.busy
+      ? [
+          st.activeTurnStartedAt
+            ? formatDurationShort((Date.now() - st.activeTurnStartedAt) / 1000)
+            : null,
+          st.lastActivityAt
+            ? `last activity ${formatDurationShort((Date.now() - st.lastActivityAt) / 1000)} ago`
+            : null,
+          st.currentActivity ? `\`${st.currentActivity.slice(0, 60)}\`` : null,
+        ]
+          .filter(Boolean)
+          .join(', ')
+      : ''
+    const statusHeader = st.running
+      ? st.busy
+        ? `working${busyDetails ? ` — ${busyDetails}` : ''}`
+        : 'idle'
+      : 'stopped'
     const sent = await msg.reply(
       [
-        `**Status** (${st.running ? (st.busy ? 'working' : 'idle') : 'stopped'})`,
+        `**Status** (${statusHeader})`,
         `- **CWD**: \`${st.cwd}\``,
         `- **Permission mode**: \`${st.permissionMode}\``,
         `- **Conversation**: \`${st.conversationId ?? 'new'}\``,
@@ -689,6 +751,7 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
       toolbox.noteSent(sent.id)
       return true
     }
+    const wasBusy = sessions.get(chatId).getStatus().busy
     sessions.get(chatId).stop()
     if (target?.toLowerCase() === 'all') {
       const cancelled = subagents.cancelForChat(chatId)
@@ -697,6 +760,20 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
       )
       toolbox.noteSent(sent.id)
       return true
+    }
+    if (msg.channel.isThread()) {
+      const threadWorkers = subagents.getActiveForThread(chatId)
+      if (threadWorkers.running.length > 0 || threadWorkers.queued.length > 0) {
+        const cancelled = subagents.cancelForChat(chatId)
+        const parts: string[] = []
+        if (wasBusy) parts.push('stopped the active turn')
+        if (cancelled > 0) parts.push(`cancelled ${cancelled} active thread worker(s)`)
+        const sent = await msg.reply(
+          `${parts.length > 0 ? parts.join(' and ').replace(/^./, c => c.toUpperCase()) : 'Stopped'}. Send a new message whenever you're ready to continue.`,
+        )
+        toolbox.noteSent(sent.id)
+        return true
+      }
     }
     const stillRunning = subagents.getSummary(chatId).running.length
     const hint =
@@ -908,6 +985,7 @@ async function handleInbound(msg: Message): Promise<void> {
 
   // Typing indicator loop while agy works (runs in dynamic mode too so users can see the message was received)
   let typingTimer: ReturnType<typeof setInterval> | null = null
+  let busyNoticeTimer: ReturnType<typeof setTimeout> | null = null
   if (isSendable(msg.channel)) {
     void msg.channel.sendTyping().catch(() => {})
     typingTimer = setInterval(() => {
@@ -915,6 +993,20 @@ async function handleInbound(msg: Message): Promise<void> {
         void msg.channel.sendTyping().catch(() => {})
       }
     }, 8000)
+  }
+
+  const sendBusyNotice = async (content: string) => {
+    const now = Date.now()
+    const prev = lastBusyNoticeAt.get(msg.channelId) ?? 0
+    if (now - prev < BUSY_NOTICE_COOLDOWN_MS) return
+    lastBusyNoticeAt.set(msg.channelId, now)
+    try {
+      const sent = await msg.reply({
+        content,
+        allowedMentions: { repliedUser: false, parse: [] },
+      })
+      toolbox.noteSent(sent.id)
+    } catch {}
   }
 
   try {
@@ -926,6 +1018,30 @@ async function handleInbound(msg: Message): Promise<void> {
           : msg.channelId
     channelLabels.set(msg.channelId, channelLabel)
 
+    let queueNote: string | undefined
+
+    // If a dedicated-thread subagent worker is still running/queued in this thread,
+    // reply immediately with its live status and wait for it to finish so its
+    // conversationId is seeded cleanly before running the user's follow-up.
+    if (msg.channel.isThread()) {
+      const threadWorkers = subagents.getActiveForThread(msg.channelId)
+      const activeWorker = threadWorkers.running[0] ?? threadWorkers.queued[0]
+      if (activeWorker) {
+        const waitStartedAt = Date.now()
+        if (!isDynamicAmbient) {
+          void sendBusyNotice(formatBusyThreadWorkerNotice(activeWorker, waitStartedAt))
+        }
+        const waitOutcome = await subagents.waitForThreadWorkers(msg.channelId)
+        if (waitOutcome === 'cancelled') {
+          return
+        }
+        const waitedSec = Math.max(0, Math.round((Date.now() - waitStartedAt) / 1000))
+        queueNote =
+          `[Note: This message was sent while subagent ${activeWorker.id} (${activeWorker.role}) was still working in this thread (waited ${formatDurationShort(waitedSec)}). ` +
+          `That run has now finished above. Address any new requests or follow-up questions; if this was only a status check already answered by the finished update, you may output NO_REPLY.]`
+      }
+    }
+
     const completedUpdates = subagents.drainCompletedUpdates(msg.channelId)
     const subagentUpdatesBlock = formatCompletedUpdatesBlock(completedUpdates)
 
@@ -933,6 +1049,7 @@ async function handleInbound(msg: Message): Promise<void> {
       responseMode: result.responseMode,
       mentioned: result.mentioned,
       subagentUpdatesBlock: subagentUpdatesBlock || undefined,
+      queueNote,
     })
     const modeLabel =
       result.responseMode === 'dynamic'
@@ -941,12 +1058,44 @@ async function handleInbound(msg: Message): Promise<void> {
           : 'dynamic'
         : undefined
     const session = sessions.get(msg.channelId)
-    const turnResult = await session.send(prompt, {
-      channelLabel,
-      author: msg.author.username,
-      preview: cleanedText || (msg.attachments.size > 0 ? '(attachment)' : ''),
-      modeLabel,
-    })
+    const preStatus = session.getStatus()
+    if (preStatus.busy && !isDynamicAmbient) {
+      const queuePos = preStatus.queued + 1
+      const turnAgeMs = preStatus.activeTurnStartedAt
+        ? Date.now() - preStatus.activeTurnStartedAt
+        : 0
+      const notifyBusySession = () => {
+        const cur = session.getStatus()
+        if (!cur.busy) return
+        void sendBusyNotice(formatBusySessionNotice(cur, queuePos))
+      }
+      if (turnAgeMs >= BUSY_NOTICE_IMMEDIATE_AGE_MS) {
+        notifyBusySession()
+      } else {
+        busyNoticeTimer = setTimeout(() => {
+          busyNoticeTimer = null
+          notifyBusySession()
+        }, BUSY_NOTICE_DELAY_MS)
+      }
+    }
+
+    const turnResult = await session.send(
+      prompt,
+      {
+        channelLabel,
+        author: msg.author.username,
+        preview: cleanedText || (msg.attachments.size > 0 ? '(attachment)' : ''),
+        modeLabel,
+      },
+      {
+        onStart: () => {
+          if (busyNoticeTimer) {
+            clearTimeout(busyNoticeTimer)
+            busyNoticeTimer = null
+          }
+        },
+      },
+    )
 
     // Only auto-post final text if the agent did not already send via `reply` and did not opt to stay silent.
     if (
@@ -983,6 +1132,7 @@ async function handleInbound(msg: Message): Promise<void> {
       }
     }
   } finally {
+    if (busyNoticeTimer) clearTimeout(busyNoticeTimer)
     if (typingTimer) clearInterval(typingTimer)
   }
 }

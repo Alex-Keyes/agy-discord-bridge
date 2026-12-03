@@ -2,14 +2,35 @@ import type { GroupPolicy, GroupResponseMode } from './config.ts'
 
 export const NO_REPLY_TOKEN = 'NO_REPLY'
 
+const SINGLE_NO_REPLY_LINE_RE = /^[\[`<*_\s]*NO_REPLY[\]`>*_.\s]*$/i
+
 /**
- * Returns true if the agent's entire response is the silent NO_REPLY sentinel
- * (optionally wrapped in simple punctuation/markdown delimiters like [NO_REPLY] or `NO_REPLY`).
+ * Returns true if the agent's entire response consists only of the silent NO_REPLY sentinel
+ * (one or more lines, optionally wrapped in simple punctuation/markdown delimiters like [NO_REPLY] or `NO_REPLY`).
  */
 export function isNoReply(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed) return false
-  return /^[\[`<*_\s]*NO_REPLY[\]`>*_.\s]*$/i.test(trimmed)
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+  return lines.length > 0 && lines.every(l => SINGLE_NO_REPLY_LINE_RE.test(l))
+}
+
+/**
+ * Removes standalone `NO_REPLY` sentinel lines when mixed with real response text
+ * (e.g. multi-step agy turns where an earlier planner step emitted `NO_REPLY` before
+ * a later step produced the actual reply). Preserves pure `NO_REPLY` responses so
+ * `isNoReply` / `shouldSuppressFallbackReply` still suppress them.
+ */
+export function cleanAgentResponse(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed || isNoReply(trimmed)) return trimmed
+  const filtered = trimmed
+    .split(/\r?\n/)
+    .filter(line => !SINGLE_NO_REPLY_LINE_RE.test(line.trim()))
+  return filtered.join('\n').trim()
 }
 
 export interface FallbackReplyDecisionInput {

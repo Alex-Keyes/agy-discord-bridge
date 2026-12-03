@@ -77,6 +77,7 @@ export interface RuntimeConfig {
   maxSubagents: number
   subagentTimeoutMs: number
   subagentStallTimeoutMs: number
+  turnStallTimeoutMs: number
   subagentThreads: SubagentThreadMode
   discordLiveStatus: boolean
   dashboardMode: DashboardMode
@@ -216,6 +217,14 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
       ? subagentStallTimeoutRaw
       : 10 * 60 * 1000
 
+  const turnStallTimeoutRaw = Number(
+    process.env.AGY_TURN_STALL_TIMEOUT_MS ?? 10 * 60 * 1000,
+  )
+  const turnStallTimeoutMs =
+    Number.isFinite(turnStallTimeoutRaw) && turnStallTimeoutRaw >= 0
+      ? turnStallTimeoutRaw
+      : 10 * 60 * 1000
+
   const cwdEnv = process.env.AGY_CWD?.trim()
   const defaultCwd = cwdEnv
     ? cwdEnv.startsWith('~/')
@@ -276,6 +285,7 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     maxSubagents,
     subagentTimeoutMs,
     subagentStallTimeoutMs,
+    turnStallTimeoutMs,
     subagentThreads,
     discordLiveStatus,
     dashboardMode,

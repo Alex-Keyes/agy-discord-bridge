@@ -6,6 +6,7 @@ import type { RuntimeConfig } from '../src/config.ts'
 import {
   SubagentManager,
   formatCompletedUpdatesBlock,
+  formatThreadStartAck,
 } from '../src/subagent-manager.ts'
 
 const tempDirs: string[] = []
@@ -31,6 +32,7 @@ function makeRuntime(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     maxSubagents: 2,
     subagentTimeoutMs: 0,
     subagentStallTimeoutMs: 5000,
+    turnStallTimeoutMs: 5000,
     subagentThreads: 'auto',
     discordLiveStatus: true,
     dashboardMode: 'off',
@@ -383,8 +385,16 @@ describe('SubagentManager', () => {
 
     await mgr.waitForIdle()
 
-    // Delivery goes directly to the thread (without redundant replyTo)
-    expect(delivered).toEqual([{ chatId: 'thread-999', text: 'posted in thread', replyTo: undefined }])
+    // Delivery goes directly to the thread (without redundant replyTo),
+    // preceded by the automatic thread-start acknowledgment
+    expect(delivered).toEqual([
+      {
+        chatId: 'thread-999',
+        text: formatThreadStartAck({ id: res.id, role: 'Bug Fixer' }),
+        replyTo: undefined,
+      },
+      { chatId: 'thread-999', text: 'posted in thread', replyTo: undefined },
+    ])
     // Parent channel coordinator still receives <subagent_updates>
     const updates = mgr.drainCompletedUpdates('parent-chan')
     expect(updates).toHaveLength(1)
@@ -394,5 +404,224 @@ describe('SubagentManager', () => {
       { id: res.id, threadId: 'thread-999', conversationId: 'conv-thread-1', toolCount: 1 },
     ])
     expect(stateChanges).toBeGreaterThanOrEqual(3)
+  })
+
+  test('posts thread-start ack via deliverNotice only for dedicated threads without setting repliedViaTool', async () => {
+    const notices: Array<{ chatId: string; text: string }> = []
+    const delivered: Array<{ chatId: string; text: string; replyTo?: string }> = []
+
+    const mgr = new SubagentManager({
+      runtime: makeRuntime({ maxSubagents: 2 }),
+      createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+      getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
+      deliverText: async (chatId, text, replyTo) => {
+        delivered.push({ chatId, text, replyTo })
+      },
+      deliverError: async () => {},
+      deliverNotice: async (chatId, text) => {
+        notices.push({ chatId, text })
+      },
+      spawnProcess: createMockSpawner(() => ({ delayMs: 40, response: 'final worker answer' })),
+    })
+
+    const threaded = mgr.spawn({
+      chatId: 'guild-chan',
+      task: 'threaded task',
+      role: 'Thread Worker',
+      replyTo: 'msg-1',
+      threadId: 'thread-123',
+    })
+    const direct = mgr.spawn({
+      chatId: 'dm-chan',
+      task: 'direct task',
+      role: 'DM Worker',
+      replyTo: 'msg-2',
+    })
+
+    // Start ack is dispatched immediately for the dedicated thread, never for non-threaded chats
+    expect(notices).toEqual([
+      {
+        chatId: 'thread-123',
+        text: `🚀 **Thread Worker** (\`${threaded.id}\`) started working on this task…`,
+      },
+    ])
+
+    await mgr.waitForIdle()
+
+    // Both workers still deliver their final answers normally (repliedViaTool stayed false)
+    const threadedRec = mgr.getSummary('guild-chan').recent.find(r => r.id === threaded.id)
+    const directRec = mgr.getSummary('dm-chan').recent.find(r => r.id === direct.id)
+    expect(threadedRec?.repliedViaTool).toBe(false)
+    expect(directRec?.repliedViaTool).toBe(false)
+    expect(delivered).toContainEqual({
+      chatId: 'thread-123',
+      text: 'final worker answer',
+      replyTo: undefined,
+    })
+    expect(delivered).toContainEqual({
+      chatId: 'dm-chan',
+      text: 'final worker answer',
+      replyTo: 'msg-2',
+    })
+  })
+
+  test('delays thread-start ack until a queued worker starts and skips it if cancelled while queued', async () => {
+    const notices: Array<{ chatId: string; text: string }> = []
+    let count = 0
+
+    const mgr = new SubagentManager({
+      runtime: makeRuntime({ maxSubagents: 1 }),
+      createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+      getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
+      deliverText: async () => {},
+      deliverError: async () => {},
+      deliverNotice: async (chatId, text) => {
+        notices.push({ chatId, text })
+      },
+      spawnProcess: createMockSpawner(() => {
+        const n = ++count
+        return { delayMs: n === 1 ? 80 : 30, response: `done-${n}` }
+      }),
+    })
+
+    const first = mgr.spawn({
+      chatId: 'guild-chan',
+      task: 'first task',
+      role: 'First',
+      threadId: 'thread-1',
+    })
+    const cancelled = mgr.spawn({
+      chatId: 'guild-chan',
+      task: 'cancelled task',
+      role: 'Cancelled',
+      threadId: 'thread-2',
+    })
+    const promoted = mgr.spawn({
+      chatId: 'guild-chan',
+      task: 'promoted task',
+      role: 'Promoted',
+      threadId: 'thread-3',
+    })
+
+    // Only the running worker should have acked so far
+    expect(notices).toEqual([
+      { chatId: 'thread-1', text: formatThreadStartAck({ id: first.id, role: 'First' }) },
+    ])
+
+    expect(mgr.cancel(cancelled.id).cancelled).toBe(true)
+
+    await mgr.waitForIdle()
+
+    // Promoted worker acks when it starts; cancelled-while-queued worker never acks
+    expect(notices).toEqual([
+      { chatId: 'thread-1', text: formatThreadStartAck({ id: first.id, role: 'First' }) },
+      { chatId: 'thread-3', text: formatThreadStartAck({ id: promoted.id, role: 'Promoted' }) },
+    ])
+  })
+
+  test('continues running and delivers final answer even if thread-start ack fails', async () => {
+    const delivered: Array<{ chatId: string; text: string }> = []
+    const origError = console.error
+    console.error = () => {}
+
+    try {
+      const mgr = new SubagentManager({
+        runtime: makeRuntime({ maxSubagents: 1 }),
+        createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+        getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
+        deliverText: async (chatId, text) => {
+          delivered.push({ chatId, text })
+        },
+        deliverError: async () => {},
+        deliverNotice: async () => {
+          throw new Error('simulated discord 503')
+        },
+        spawnProcess: createMockSpawner(() => ({ delayMs: 30, response: 'still succeeded' })),
+      })
+
+      mgr.spawn({
+        chatId: 'guild-chan',
+        task: 'resilient task',
+        role: 'Resilient Worker',
+        threadId: 'thread-err',
+      })
+
+      await mgr.waitForIdle()
+      expect(delivered).toEqual([{ chatId: 'thread-err', text: 'still succeeded' }])
+    } finally {
+      console.error = origError
+    }
+  })
+
+  test('matches, cancels, and awaits dedicated-thread workers by threadId without blocking non-threaded thread workers', async () => {
+    const events: string[] = []
+    let spawnCount = 0
+
+    const mgr = new SubagentManager({
+      runtime: makeRuntime({ maxSubagents: 4 }),
+      createWorkerRuntimeDir: id => makeTempDir(`worker-${id}-`),
+      getChatDefaults: () => ({ cwd: process.cwd(), permissionMode: 'always-proceed' }),
+      deliverText: async () => {},
+      deliverError: async () => {},
+      onWorkerCompleted: record => {
+        events.push(`completed:${record.id}:${record.status}`)
+      },
+      spawnProcess: createMockSpawner(() => {
+        const n = ++spawnCount
+        return { delayMs: n === 1 ? 120 : 120, response: `ok-${n}` }
+      }),
+    })
+
+    // 1. Dedicated-thread worker spawned from parent-chan into thread-A
+    const dedicated = mgr.spawn({
+      chatId: 'parent-chan',
+      task: 'initial dedicated task',
+      role: 'Thread Owner',
+      threadId: 'thread-A',
+    })
+
+    // 2. Non-threaded background worker spawned FROM thread-B's own session
+    const childFromThread = mgr.spawn({
+      chatId: 'thread-B',
+      task: 'background helper in thread-B',
+      role: 'Helper',
+    })
+
+    // getSummary(threadId) finds dedicated-thread workers by threadId
+    expect(mgr.getSummary('thread-A').running.map(r => r.id)).toEqual([dedicated.id])
+    expect(mgr.list('thread-A')).toContain(dedicated.id)
+
+    // getActiveForThread only tracks dedicated-thread workers (not workers spawned from thread-B)
+    expect(mgr.getActiveForThread('thread-A').running.map(r => r.id)).toEqual([dedicated.id])
+    expect(mgr.getActiveForThread('thread-B').running).toEqual([])
+    expect(mgr.getSummary('thread-B').running.map(r => r.id)).toEqual([childFromThread.id])
+
+    // waitForThreadWorkers resolves AFTER onWorkerCompleted runs
+    const waiter = mgr.waitForThreadWorkers('thread-A').then(outcome => {
+      events.push(`waiter:${outcome}`)
+      return outcome
+    })
+
+    expect(await waiter).toBe('completed')
+    const compIdx = events.indexOf(`completed:${dedicated.id}:completed`)
+    const waitIdx = events.indexOf('waiter:completed')
+    expect(compIdx).toBeGreaterThanOrEqual(0)
+    expect(waitIdx).toBeGreaterThan(compIdx)
+
+    await mgr.waitForIdle()
+
+    // Now test cancelling a dedicated-thread worker via cancelForChat(threadId)
+    const toCancel = mgr.spawn({
+      chatId: 'parent-chan',
+      task: 'long task to cancel',
+      role: 'Cancellable',
+      threadId: 'thread-C',
+    })
+    const cancelWaiter = mgr.waitForThreadWorkers('thread-C')
+    expect(mgr.cancelForChat('thread-C')).toBe(1)
+    expect(await cancelWaiter).toBe('cancelled')
+    expect(mgr.getSummary('thread-C').running).toEqual([])
+    expect(mgr.getSummary('thread-C').recent[0]?.id).toBe(toCancel.id)
+    expect(mgr.getSummary('thread-C').recent[0]?.status).toBe('cancelled')
   })
 })

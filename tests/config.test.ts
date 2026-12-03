@@ -155,6 +155,7 @@ describe('security guards and token storage', () => {
       'AGY_SUBAGENT_EFFORT',
       'AGY_SUBAGENT_TIMEOUT_MS',
       'AGY_SUBAGENT_STALL_TIMEOUT_MS',
+      'AGY_TURN_STALL_TIMEOUT_MS',
       'AGY_SUBAGENT_THREADS',
       'AGY_DISCORD_LIVE_STATUS',
       'AGY_DASHBOARD',
@@ -172,6 +173,7 @@ describe('security guards and token storage', () => {
       delete process.env.AGY_SUBAGENT_EFFORT
       delete process.env.AGY_SUBAGENT_TIMEOUT_MS
       delete process.env.AGY_SUBAGENT_STALL_TIMEOUT_MS
+      delete process.env.AGY_TURN_STALL_TIMEOUT_MS
       delete process.env.AGY_SUBAGENT_THREADS
       delete process.env.AGY_DISCORD_LIVE_STATUS
       delete process.env.AGY_DASHBOARD
@@ -186,6 +188,7 @@ describe('security guards and token storage', () => {
       expect(cfg.subagentEffort).toBe('high')
       expect(cfg.subagentTimeoutMs).toBe(0)
       expect(cfg.subagentStallTimeoutMs).toBe(10 * 60 * 1000)
+      expect(cfg.turnStallTimeoutMs).toBe(10 * 60 * 1000)
       expect(cfg.subagentThreads).toBe('auto')
       expect(cfg.discordLiveStatus).toBe(true)
       expect(cfg.dashboardMode).toBe('auto')
@@ -216,6 +219,11 @@ describe('security guards and token storage', () => {
 
       process.env.AGY_PR_WATCH_INTERVAL_MS = '0'
       expect(loadRuntimeConfig(dir).prWatchIntervalMs).toBe(0)
+
+      process.env.AGY_TURN_STALL_TIMEOUT_MS = '120000'
+      expect(loadRuntimeConfig(dir).turnStallTimeoutMs).toBe(120_000)
+      process.env.AGY_TURN_STALL_TIMEOUT_MS = '0'
+      expect(loadRuntimeConfig(dir).turnStallTimeoutMs).toBe(0)
     } finally {
       for (const k of keys) {
         if (prev[k] === undefined) delete process.env[k]

@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
   DiscordSubagentStatusBoard,
+  formatBusySessionNotice,
+  formatBusyThreadWorkerNotice,
   formatDiscordStatusBoard,
   formatDurationShort,
 } from '../src/discord-status.ts'
@@ -72,6 +74,51 @@ describe('DiscordSubagentStatusBoard', () => {
     expect(text).toContain('`#1` `sa-bbb222` **Test Runner** → <#thr-2> — queued')
     expect(text).toContain('✅ `sa-ccc333` **PR Reviewer** (`1m 15s`) — Reviewed PR #583')
     expect(formatDurationShort(3665)).toBe('1h 1m')
+  })
+
+  test('formats busy session and thread-worker notices with live activity and stop hint', () => {
+    const sessionNotice = formatBusySessionNotice(
+      {
+        activeTurnStartedAt: 10_000,
+        lastActivityAt: 100_000,
+        currentActivity: '⚙ run_command(python train.py)',
+        queued: 2,
+      },
+      2,
+      190_000,
+    )
+    expect(sessionNotice).toContain('3m')
+    expect(sessionNotice).toContain('last activity `1m 30s` ago')
+    expect(sessionNotice).toContain('⚙ run_command(python train.py)')
+    expect(sessionNotice).toContain('#2 in queue')
+    expect(sessionNotice).toContain('!agy stop')
+
+    const runningWorkerNotice = formatBusyThreadWorkerNotice(
+      makeRecord({
+        id: 'sa-rl0001',
+        role: 'RL Explorer',
+        status: 'running',
+        startedAt: 10_000,
+        lastActivityAt: 50_000,
+        toolCount: 7,
+        currentActivity: '⚙ read_file(runs/train.log)',
+      }),
+      70_000,
+    )
+    expect(runningWorkerNotice).toContain('**RL Explorer** (`sa-rl0001`)')
+    expect(runningWorkerNotice).toContain('`1m`, 7 tools, last activity `20s` ago')
+    expect(runningWorkerNotice).toContain('!agy stop')
+
+    const queuedWorkerNotice = formatBusyThreadWorkerNotice(
+      makeRecord({
+        id: 'sa-rl0002',
+        role: 'RL Explorer',
+        status: 'queued',
+      }),
+      70_000,
+    )
+    expect(queuedWorkerNotice).toContain('queued to start in this thread')
+    expect(queuedWorkerNotice).toContain('!agy stop')
   })
 
   test('posts once, edits in-place during wave, and finalizes when all workers complete', async () => {

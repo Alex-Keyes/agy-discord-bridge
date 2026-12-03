@@ -19,6 +19,7 @@ import {
   type TurnDisplayMeta,
   formatToolSummary,
 } from './stream-logger.ts'
+import { cleanAgentResponse } from './response-policy.ts'
 
 export type { TurnDisplayMeta } from './stream-logger.ts'
 
@@ -34,6 +35,7 @@ export interface ChatSessionStatus {
   currentActivity?: string
   lastPreview?: string
   activeTurnStartedAt?: number
+  lastActivityAt?: number
   uptimeSeconds?: number
 }
 
@@ -80,9 +82,15 @@ export interface TurnResult {
   repliedViaTool: boolean
 }
 
+export interface SendTurnOptions {
+  /** Invoked right when this turn is dequeued and sent to `agy`. */
+  onStart?: () => void
+}
+
 interface PendingTurn {
   prompt: string
   displayMeta?: TurnDisplayMeta
+  onStart?: () => void
   resolve: (result: TurnResult) => void
   reject: (err: Error) => void
   textBuffer: string
@@ -128,11 +136,13 @@ class ChatSession {
   private activeTurn: PendingTurn | null = null
   private stderrLines: string[] = []
   private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private stallTimer: ReturnType<typeof setTimeout> | null = null
   private startedAt: number | null = null
   private channelLabel?: string
   private currentActivity?: string
   private lastPreview?: string
   private activeTurnStartedAt?: number
+  private lastActivityAt?: number
 
   constructor(
     chatId: string,
@@ -182,13 +192,32 @@ class ChatSession {
       currentActivity: this.currentActivity,
       lastPreview: this.lastPreview,
       activeTurnStartedAt: this.activeTurnStartedAt,
+      lastActivityAt: this.lastActivityAt,
       uptimeSeconds: this.startedAt ? Math.floor((Date.now() - this.startedAt) / 1000) : undefined,
     }
+  }
+
+  canAcceptSeed(): boolean {
+    return (
+      !this.conversationId &&
+      this.proc === null &&
+      this.activeTurn === null &&
+      this.queue.length === 0
+    )
+  }
+
+  applySeed(saved: SavedSession): void {
+    this.conversationId = saved.conversationId
+    if (saved.cwd) this.cwd = saved.cwd
+    if (saved.permissionMode) this.permissionMode = saved.permissionMode
+    this.streamLogger.attachConversation(saved.conversationId, true)
+    this.onStateChange?.()
   }
 
   markRepliedViaTool(): void {
     if (this.activeTurn) {
       this.activeTurn.repliedViaTool = true
+      this.noteActivity()
     }
   }
 
@@ -196,9 +225,13 @@ class ChatSession {
     this.streamLogger.onDeliveryOutcome(outcome, isSilent)
   }
 
-  async send(prompt: string, displayMeta?: TurnDisplayMeta): Promise<TurnResult> {
+  async send(
+    prompt: string,
+    displayMeta?: TurnDisplayMeta,
+    options?: SendTurnOptions,
+  ): Promise<TurnResult> {
     try {
-      return await this.enqueueTurn(prompt, displayMeta)
+      return await this.enqueueTurn(prompt, displayMeta, options)
     } catch (err) {
       if (
         this.conversationId &&
@@ -209,15 +242,28 @@ class ChatSession {
         console.warn(`[agy:${this.chatId}] Resume failed for ${this.conversationId}; retrying fresh session`)
         this.conversationId = undefined
         this.streamLogger.resetConversation()
-        return await this.enqueueTurn(prompt, displayMeta)
+        return await this.enqueueTurn(prompt, displayMeta, options)
       }
       throw err
     }
   }
 
-  private enqueueTurn(prompt: string, displayMeta?: TurnDisplayMeta): Promise<TurnResult> {
+  private enqueueTurn(
+    prompt: string,
+    displayMeta?: TurnDisplayMeta,
+    options?: SendTurnOptions,
+  ): Promise<TurnResult> {
     return new Promise((resolve, reject) => {
-      this.queue.push({ prompt, displayMeta, resolve, reject, textBuffer: '', repliedViaTool: false })
+      this.queue.push({
+        prompt,
+        displayMeta,
+        onStart: options?.onStart,
+        resolve,
+        reject,
+        textBuffer: '',
+        repliedViaTool: false,
+      })
+      this.onStateChange?.()
       this.pumpQueue()
     })
   }
@@ -242,6 +288,85 @@ class ChatSession {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer)
       this.idleTimer = null
+    }
+  }
+
+  private clearStallTimer(): void {
+    if (this.stallTimer) {
+      clearTimeout(this.stallTimer)
+      this.stallTimer = null
+    }
+  }
+
+  private formatTimeoutLabel(ms: number): string {
+    if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`
+    if (ms >= 1000) return `${Math.round(ms / 1000)}s`
+    return `${ms}ms`
+  }
+
+  private noteActivity(): void {
+    if (!this.activeTurn) return
+    this.lastActivityAt = Date.now()
+    this.resetStallTimer()
+  }
+
+  private resetStallTimer(): void {
+    this.clearStallTimer()
+    const stallMs = this.runtime.turnStallTimeoutMs
+    if (!this.activeTurn || stallMs <= 0) return
+    this.stallTimer = setTimeout(() => {
+      this.handleTurnStall(stallMs)
+    }, stallMs)
+  }
+
+  private handleTurnStall(stallMs: number): void {
+    const turn = this.activeTurn
+    if (!turn) return
+
+    this.clearStallTimer()
+    this.clearIdleTimer()
+    const proc = this.proc
+    this.proc = null
+    this.startedAt = null
+    this.activeTurn = null
+    this.activeTurnStartedAt = undefined
+    this.lastActivityAt = undefined
+    this.currentActivity = undefined
+
+    if (proc) {
+      try {
+        proc.stdin.end()
+      } catch {}
+      try {
+        proc.kill('SIGTERM')
+      } catch {}
+    }
+
+    const label = this.formatTimeoutLabel(stallMs)
+    if (turn.repliedViaTool) {
+      console.warn(
+        `[agy:${this.chatId}] Active turn stalled after ${label} (already replied via Discord tool); recovering session and continuing queue.`,
+      )
+      turn.resolve({
+        response: '',
+        conversationId: this.conversationId,
+        status: 'STALLED_AFTER_REPLY',
+        repliedViaTool: true,
+      })
+    } else {
+      console.warn(
+        `[agy:${this.chatId}] Active turn stalled (no activity for ${label}); resetting process while keeping conversation ${this.conversationId ?? 'none'}.`,
+      )
+      turn.reject(
+        new Error(
+          `Turn stalled (no activity for ${label}). Session process was reset while preserving conversation history.`,
+        ),
+      )
+    }
+
+    this.onStateChange?.()
+    if (this.queue.length > 0) {
+      this.pumpQueue()
     }
   }
 
@@ -335,7 +460,9 @@ class ChatSession {
     this.clearIdleTimer()
     const turn = this.queue.shift()!
     this.activeTurn = turn
-    this.activeTurnStartedAt = Date.now()
+    const now = Date.now()
+    this.activeTurnStartedAt = now
+    this.lastActivityAt = now
     if (turn.displayMeta?.channelLabel) {
       this.channelLabel = turn.displayMeta.channelLabel
     }
@@ -343,7 +470,11 @@ class ChatSession {
       this.lastPreview = turn.displayMeta.preview
     }
     this.currentActivity = 'thinking'
+    this.resetStallTimer()
     this.onStateChange?.()
+    try {
+      turn.onStart?.()
+    } catch {}
 
     try {
       const proc = this.ensureProcess()
@@ -356,8 +487,10 @@ class ChatSession {
       proc.stdin.write(payload)
       proc.stdin.flush()
     } catch (err) {
+      this.clearStallTimer()
       this.activeTurn = null
       this.activeTurnStartedAt = undefined
+      this.lastActivityAt = undefined
       this.currentActivity = undefined
       this.onStateChange?.()
       turn.reject(err instanceof Error ? err : new Error(String(err)))
@@ -374,6 +507,9 @@ class ChatSession {
       while (true) {
         const { value, done } = await reader.read()
         if (done) break
+        if (this.proc === proc && value && value.length > 0) {
+          this.noteActivity()
+        }
         buffer += decoder.decode(value, { stream: true })
 
         let idx = buffer.indexOf('\n')
@@ -403,6 +539,9 @@ class ChatSession {
       while (true) {
         const { value, done } = await reader.read()
         if (done) break
+        if (this.proc === proc && value && value.length > 0) {
+          this.noteActivity()
+        }
         buffer += decoder.decode(value, { stream: true })
         let idx = buffer.indexOf('\n')
         while (idx !== -1) {
@@ -434,6 +573,10 @@ class ChatSession {
     this.proc = null
     this.startedAt = null
     this.clearIdleTimer()
+    this.clearStallTimer()
+    this.activeTurnStartedAt = undefined
+    this.lastActivityAt = undefined
+    this.currentActivity = undefined
 
     const tail = this.stderrLines.slice(-5).join('\n')
     const isAuthFailure = isAuthErrorText(tail)
@@ -455,9 +598,11 @@ class ChatSession {
       while (this.queue.length > 0) {
         this.queue.shift()!.reject(err)
       }
+      this.onStateChange?.()
       return
     }
 
+    this.onStateChange?.()
     if (this.queue.length > 0) {
       this.pumpQueue()
     }
@@ -508,14 +653,16 @@ class ChatSession {
       }
 
       const turn = this.activeTurn
+      this.clearStallTimer()
       this.activeTurn = null
       this.activeTurnStartedAt = undefined
+      this.lastActivityAt = undefined
       this.currentActivity = undefined
       this.onStateChange?.()
 
       if (turn) {
         const status = res?.status ?? 'UNKNOWN'
-        const text = (res?.response ?? turn.textBuffer ?? '').trim()
+        const text = cleanAgentResponse(res?.response ?? turn.textBuffer ?? '')
 
         if (status !== 'SUCCESS' && !text && !turn.repliedViaTool) {
           const rawErr = res?.error || `agy returned status ${status}`
@@ -593,10 +740,12 @@ class ChatSession {
 
   private killProcess(reason: string | Error): void {
     this.clearIdleTimer()
+    this.clearStallTimer()
     const proc = this.proc
     this.proc = null
     this.startedAt = null
     this.activeTurnStartedAt = undefined
+    this.lastActivityAt = undefined
     this.currentActivity = undefined
 
     if (proc) {
@@ -694,7 +843,11 @@ export class AgySessionManager {
    */
   seedConversation(chatId: string, saved: SavedSession): void {
     if (!chatId || !saved.conversationId) return
-    if (this.sessions.has(chatId)) return
+    const existing = this.sessions.get(chatId)
+    if (existing) {
+      if (!existing.canAcceptSeed()) return
+      existing.applySeed(saved)
+    }
     this.store[chatId] = saved
     saveStore(this.store, this.stateDir)
   }
