@@ -61,6 +61,21 @@ export interface AccessConfig {
 
 export type DashboardMode = 'auto' | 'on' | 'off'
 export type SubagentThreadMode = 'auto' | 'off'
+export type VoiceTtsEngine = 'kokoro' | 'piper'
+
+export interface VoiceConfig {
+  enabled: boolean
+  pythonBin: string
+  modelsDir: string
+  sttModel: string
+  ttsEngine: VoiceTtsEngine
+  ttsVoice: string
+  ttsSpeed: number
+  silenceMs: number
+  maxSpeechChars: number
+  aloneTimeoutMs: number
+  cpuThreads: number
+}
 
 export interface RuntimeConfig {
   token: string
@@ -90,6 +105,7 @@ export interface RuntimeConfig {
   prWatchIntervalMs: number
   prWatchArchiveOnClose: boolean
   ghBin: string
+  voice?: VoiceConfig
 }
 
 export const MAX_CHUNK_LIMIT = 2000
@@ -264,6 +280,8 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE === 'true' ||
     process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE === '1'
 
+  const voice = loadVoiceConfig(stateDir)
+
   return {
     token,
     agyBin: process.env.AGY_BIN?.trim() || 'agy',
@@ -298,6 +316,73 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     prWatchIntervalMs,
     prWatchArchiveOnClose,
     ghBin: process.env.GH_BIN?.trim() || 'gh',
+    voice,
+  }
+}
+
+function expandHomePath(raw: string): string {
+  return raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : resolve(raw)
+}
+
+export function loadVoiceConfig(stateDir = getStateDir()): VoiceConfig {
+  const enabled =
+    process.env.AGY_VOICE_ENABLED !== 'false' && process.env.AGY_VOICE_ENABLED !== '0'
+
+  const defaultVenvPython = join(stateDir, 'voice-venv', 'bin', 'python')
+  const rawPython = process.env.AGY_VOICE_PYTHON?.trim()
+  const pythonBin = rawPython
+    ? expandHomePath(rawPython)
+    : existsSync(defaultVenvPython)
+      ? defaultVenvPython
+      : 'python3'
+
+  const rawModelsDir = process.env.AGY_VOICE_MODELS_DIR?.trim()
+  const modelsDir = rawModelsDir ? expandHomePath(rawModelsDir) : join(stateDir, 'voice-models')
+
+  const sttModel = process.env.AGY_VOICE_STT_MODEL?.trim() || 'base.en'
+
+  const rawEngine = (process.env.AGY_VOICE_TTS_ENGINE ?? 'kokoro').trim().toLowerCase()
+  const ttsEngine: VoiceTtsEngine = rawEngine === 'piper' ? 'piper' : 'kokoro'
+
+  const defaultVoice = ttsEngine === 'piper' ? 'en_US-lessac-medium' : 'af_heart'
+  const ttsVoice = process.env.AGY_VOICE_TTS_VOICE?.trim() || defaultVoice
+
+  const speedRaw = Number(process.env.AGY_VOICE_TTS_SPEED ?? 1.05)
+  const ttsSpeed =
+    Number.isFinite(speedRaw) && speedRaw >= 0.5 && speedRaw <= 2.0 ? speedRaw : 1.05
+
+  const silenceRaw = Number(process.env.AGY_VOICE_SILENCE_MS ?? 1000)
+  const silenceMs =
+    Number.isFinite(silenceRaw) && silenceRaw >= 300 && silenceRaw <= 5000
+      ? Math.floor(silenceRaw)
+      : 1000
+
+  const maxCharsRaw = Number(process.env.AGY_VOICE_MAX_SPEECH_CHARS ?? 1200)
+  const maxSpeechChars =
+    Number.isFinite(maxCharsRaw) && maxCharsRaw >= 100 ? Math.floor(maxCharsRaw) : 1200
+
+  const aloneRaw = Number(process.env.AGY_VOICE_ALONE_TIMEOUT_MS ?? 60_000)
+  const aloneTimeoutMs =
+    Number.isFinite(aloneRaw) && aloneRaw >= 0 ? Math.floor(aloneRaw) : 60_000
+
+  const threadsRaw = Number(process.env.AGY_VOICE_CPU_THREADS ?? 4)
+  const cpuThreads =
+    Number.isFinite(threadsRaw) && threadsRaw >= 1 && threadsRaw <= 32
+      ? Math.floor(threadsRaw)
+      : 4
+
+  return {
+    enabled,
+    pythonBin,
+    modelsDir,
+    sttModel,
+    ttsEngine,
+    ttsVoice,
+    ttsSpeed,
+    silenceMs,
+    maxSpeechChars,
+    aloneTimeoutMs,
+    cpuThreads,
   }
 }
 

@@ -24,7 +24,8 @@ When a message arrives on Discord, the bridge gates it against your allowlist, f
 - **Interactive live terminal dashboard & stream view** — when running in a TTY (`AGY_DASHBOARD=auto`), renders a live split TUI showing the **Coordinator** status, a selectable list of running/queued/recent **Subagents** with live tool activity and elapsed time, and an isolated per-agent live log pane (`↑/↓` select, `l` toggle all/selected logs, `[/]` scroll, `x` cancel selected worker, `q` quit). Falls back cleanly to linear streaming (`AGY_DASHBOARD=off`) when piped.
 - **Full access control & security** — DM pairing codes (1h TTL, 2-reply cap, 3-pending cap, confirmation DM on approval), allowlists, per-channel guild opt-in, thread inheritance, reply-to-bot & `mentionPatterns` detection, `DISCORD_ACCESS_MODE=static`, corrupt config recovery, and bot-loop prevention.
 - **Antigravity Plugin included (`./plugin`)** — install with `agy plugin install ./plugin` to get `/discord:access` and `/discord:configure` slash commands in interactive `agy` sessions.
-- **In-chat control commands** — `!agy status`, `!agy workers`, `!agy watch`, `!agy reset`, `!agy stop [id|all]`, `!agy cwd <path>`, `!agy mode <mode>`, `!agy help`.
+- **Live Discord Voice Channels (`!join` / `!leave`, zero API cost)** — hop into any Discord voice channel, type `!join` in an allowlisted text channel, and talk directly to Antigravity. Uses local CPU `faster-whisper` (`base.en` int8) for STT and local `kokoro-onnx` (or `piper-tts` for ultra-low latency) for sentence-pipelined TTS, mirrors both spoken transcripts and replies to the text channel, supports live voice controls (`!agy voice engine kokoro|piper`, `!agy voice voice <name>`, `!agy voice stop`, `!agy voice mute|unmute`), and still has full access to project tools and background subagents.
+- **In-chat control commands** — `!join`, `!leave`, `!agy voice`, `!agy status`, `!agy workers`, `!agy watch`, `!agy reset`, `!agy stop [id|all]`, `!agy cwd <path>`, `!agy mode <mode>`, `!agy help`.
 
 ## Prerequisites
 
@@ -41,7 +42,7 @@ When a message arrives on Discord, the bridge gates it against your allowlist, f
    - Click **Reset Token** and copy the token.
 3. Go to **OAuth2 → URL Generator**:
    - Scope: `bot`
-   - Bot Permissions: `View Channels`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Manage Threads`, `Read Message History`, `Attach Files`, `Add Reactions`
+   - Bot Permissions: `View Channels`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Manage Threads`, `Read Message History`, `Attach Files`, `Add Reactions` (plus `Connect` and `Speak` for Voice Channels)
    - Integration Type: **Guild Install**
 4. Open the Generated URL and add the bot to your server.
 

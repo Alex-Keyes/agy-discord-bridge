@@ -392,6 +392,7 @@ export class DiscordToolbox {
     chatId: string,
     parentChannelId: string | null | undefined,
     caller: ToolCaller,
+    text?: string,
   ) => void
   private readonly subagentThreadMode: 'auto' | 'off'
   private readonly onThreadMessage?: (
@@ -410,6 +411,7 @@ export class DiscordToolbox {
       chatId: string,
       parentChannelId: string | null | undefined,
       caller: ToolCaller,
+      text?: string,
     ) => void,
     options?: {
       subagentThreadMode?: 'auto' | 'off'
@@ -726,7 +728,7 @@ export class DiscordToolbox {
     if (ch.isThread()) {
       this.onThreadMessage?.(ch.id, parentId, text)
     }
-    this.onReplySent?.(ch.id, parentId, caller)
+    this.onReplySent?.(ch.id, parentId, caller, text)
 
     const summary =
       sentIds.length === 1

@@ -26,10 +26,12 @@ import {
   type GroupResponseMode,
   MAX_CHUNK_LIMIT,
   type PermissionMode,
+  type VoiceTtsEngine,
   getStateDir,
   getStatePaths,
   issuePairingCode,
   loadRuntimeConfig,
+  loadVoiceConfig,
   pruneExpiredPending,
   safeAttachmentName,
 } from './config.ts'
@@ -54,6 +56,9 @@ import {
 } from './response-policy.ts'
 import { SubagentManager, formatCompletedUpdatesBlock } from './subagent-manager.ts'
 import { TerminalDashboard } from './terminal-dashboard.ts'
+import { LocalVoiceEngine } from './voice-engine.ts'
+import { VoiceManager } from './voice-manager.ts'
+import { buildVoiceInboundPrompt } from './voice-speech.ts'
 
 const stateDir = getStateDir()
 const runtime = loadRuntimeConfig(stateDir)
@@ -64,6 +69,7 @@ const client = new Client({
     GatewayIntentBits.DirectMessages,
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.MessageContent,
   ],
   // DMs arrive as partial channels — messageCreate never fires without this.
@@ -72,6 +78,7 @@ const client = new Client({
 
 const channelLabels = new Map<string, string>()
 const lastBusyNoticeAt = new Map<string, number>()
+const voiceReplyCaptures = new Map<string, string[]>()
 const authAlerts = new AuthAlertTracker()
 
 const BUSY_NOTICE_IMMEDIATE_AGE_MS = 5_000
@@ -82,6 +89,7 @@ let sessions: AgySessionManager
 let subagents: SubagentManager
 let discordStatusBoard: DiscordSubagentStatusBoard
 let prWatcher: GitHubPrWatcher
+let voiceManager: VoiceManager
 let dashboard: TerminalDashboard | null = null
 let connectedBotTag = ''
 
@@ -133,11 +141,17 @@ function notifyAuthRequired(sourceChatId: string, _err: AgyAuthRequiredError): v
 const toolbox = new DiscordToolbox(
   client,
   accessStore,
-  (targetChatId, parentChannelId, caller) => {
+  (targetChatId, parentChannelId, caller, text) => {
     if (caller.kind === 'subagent') {
       subagents?.markReplied(caller.subagentId, targetChatId, parentChannelId)
     } else {
       sessions?.markReplied(targetChatId, parentChannelId)
+      if (text) {
+        const bucket =
+          voiceReplyCaptures.get(targetChatId) ??
+          (parentChannelId ? voiceReplyCaptures.get(parentChannelId) : undefined)
+        if (bucket) bucket.push(text)
+      }
     }
   },
   {
@@ -369,6 +383,116 @@ discordStatusBoard = new DiscordSubagentStatusBoard({
 })
 
 toolbox.setSubagentHandler(runtime.subagentsEnabled ? subagents : null)
+
+const voiceConfig = runtime.voice ?? loadVoiceConfig(stateDir)
+const voiceEngine = new LocalVoiceEngine(voiceConfig)
+voiceManager = new VoiceManager({
+  client,
+  accessStore,
+  engine: voiceEngine,
+  config: voiceConfig,
+  postTextNotice: async (chatId, text) => {
+    try {
+      const ch = await toolbox.fetchAllowedChannel(chatId)
+      if (!isSendable(ch)) return
+      const sent = await ch.send({ content: text, allowedMentions: { parse: [] } })
+      if (sent?.id) toolbox.noteSent(sent.id)
+    } catch (err) {
+      console.error(`[voice] Failed to post notice to ${chatId}:`, err)
+    }
+  },
+  handleUtterance: async evt => {
+    const ch = await toolbox.fetchAllowedChannel(evt.textChannelId)
+    const textChannelName =
+      'name' in ch && typeof ch.name === 'string' && ch.name ? ch.name : undefined
+    const channelLabel = textChannelName ? `#${textChannelName}` : evt.textChannelId
+    channelLabels.set(evt.textChannelId, channelLabel)
+
+    // Mirror the spoken transcript into text chat for full visibility
+    if (isSendable(ch)) {
+      try {
+        const sent = await ch.send({
+          content: `🎙️ **@${evt.username}**: ${evt.transcript}`,
+          allowedMentions: { parse: [] },
+        })
+        if (sent?.id) toolbox.noteSent(sent.id)
+      } catch (err) {
+        console.error(`[voice] Failed to post transcript to ${evt.textChannelId}:`, err)
+      }
+    }
+
+    const stopTyping = startChannelTyping(evt.textChannelId)
+    const capturedReplies: string[] = []
+    voiceReplyCaptures.set(evt.textChannelId, capturedReplies)
+
+    try {
+      const completedUpdates = subagents.drainCompletedUpdates(evt.textChannelId)
+      const subagentUpdatesBlock = formatCompletedUpdatesBlock(completedUpdates)
+      const prompt = buildVoiceInboundPrompt({
+        chatId: evt.textChannelId,
+        textChannelName,
+        voiceChannelId: evt.voiceChannelId,
+        voiceChannelName: evt.voiceChannelName,
+        userId: evt.userId,
+        username: evt.username,
+        transcript: evt.transcript,
+        subagentUpdatesBlock: subagentUpdatesBlock || undefined,
+      })
+
+      const session = sessions.get(evt.textChannelId)
+      const turnResult = await session.send(prompt, {
+        channelLabel,
+        author: evt.username,
+        preview: `🎙 ${evt.transcript}`,
+        modeLabel: 'voice',
+      })
+
+      if (turnResult.repliedViaTool) {
+        session.logDeliveryOutcome('replied via Discord tool + voice')
+        const spoken = capturedReplies.join('\n').trim() || turnResult.response.trim()
+        return spoken ? { spokenText: spoken } : null
+      }
+
+      if (!shouldSuppressFallbackReply(turnResult, { isDynamic: false })) {
+        const text = turnResult.response.trim()
+        if (!text) return null
+        await sendTextToChannel(evt.textChannelId, text, accessStore.load())
+        session.logDeliveryOutcome('posted to Discord + voice')
+        return { spokenText: text }
+      }
+
+      session.logDeliveryOutcome('silent (NO_REPLY)', true)
+      return null
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      console.error(`[voice] Error handling utterance in ${evt.textChannelId}:`, errMsg)
+      if (isAuthRequiredError(err)) {
+        await sendTextToChannel(
+          evt.textChannelId,
+          `⚠️ **Antigravity CLI authentication expired.** ${AUTH_RELOGIN_HINT}`,
+          accessStore.load(),
+        ).catch(() => {})
+        return {
+          spokenText:
+            'Antigravity authentication expired. Please sign back in on the host machine.',
+        }
+      }
+      await sendTextToChannel(
+        evt.textChannelId,
+        `Error from Antigravity:\n\`\`\`\n${errMsg.slice(0, 1500)}\n\`\`\``,
+        accessStore.load(),
+      ).catch(() => {})
+      return {
+        spokenText: 'I ran into an error handling that. Check the text channel for details.',
+      }
+    } finally {
+      if (voiceReplyCaptures.get(evt.textChannelId) === capturedReplies) {
+        voiceReplyCaptures.delete(evt.textChannelId)
+      }
+      stopTyping()
+    }
+  },
+})
 
 const VALID_MODES: PermissionMode[] = [
   'always-proceed',
@@ -649,17 +773,173 @@ async function sendFallbackReply(msg: Message, text: string, access: AccessConfi
   }
 }
 
+async function handleVoiceJoin(msg: Message): Promise<boolean> {
+  if (!msg.guild) {
+    const sent = await msg.reply(
+      'Voice channels are only available in a Discord server — run `!join` in an allowlisted server channel while in a voice channel.',
+    )
+    toolbox.noteSent(sent.id)
+    return true
+  }
+  const member =
+    msg.member ?? (await msg.guild.members.fetch(msg.author.id).catch(() => null))
+  if (!member) {
+    const sent = await msg.reply('Could not resolve your server membership for voice join.')
+    toolbox.noteSent(sent.id)
+    return true
+  }
+  const parentId = msg.channel.isThread() ? msg.channel.parentId : null
+  const res = await voiceManager.join(member, msg.channelId, parentId)
+  const sent = await msg.reply(res.message)
+  toolbox.noteSent(sent.id)
+  return true
+}
+
+async function handleVoiceLeave(msg: Message): Promise<boolean> {
+  if (!msg.guild) {
+    const sent = await msg.reply('Not in a server voice channel.')
+    toolbox.noteSent(sent.id)
+    return true
+  }
+  const res = voiceManager.leave(msg.guild.id)
+  const sent = await msg.reply(res.message)
+  toolbox.noteSent(sent.id)
+  return true
+}
+
+async function handleVoiceSubcommand(msg: Message, args: string[]): Promise<boolean> {
+  const action = (args[0] ?? 'status').toLowerCase()
+  if (action === 'join') return await handleVoiceJoin(msg)
+  if (action === 'leave' || action === 'disconnect') return await handleVoiceLeave(msg)
+
+  if (action === 'engine') {
+    const next = args[1]?.toLowerCase()
+    if (next !== 'kokoro' && next !== 'piper') {
+      const cur = voiceManager.getEngineSettings()
+      const sent = await msg.reply(
+        `Usage: \`!agy voice engine <kokoro|piper>\` (current: \`${cur.ttsEngine}\`, voice: \`${cur.ttsVoice}\`).`,
+      )
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const updated = voiceManager.updateEngineSettings({ ttsEngine: next as VoiceTtsEngine })
+    const sent = await msg.reply(
+      `Switched voice TTS engine to \`${updated.ttsEngine}\` (voice: \`${updated.ttsVoice}\`).`,
+    )
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
+  if (action === 'voice') {
+    const nextVoice = args[1]?.trim()
+    if (!nextVoice) {
+      const cur = voiceManager.getEngineSettings()
+      const sent = await msg.reply(
+        `Usage: \`!agy voice voice <name>\` (current: \`${cur.ttsVoice}\` on \`${cur.ttsEngine}\`). ` +
+          `Kokoro examples: \`af_heart\`, \`af_bella\`, \`am_michael\`, \`am_fenrir\`, \`bf_emma\`.`,
+      )
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const updated = voiceManager.updateEngineSettings({ ttsVoice: nextVoice })
+    const sent = await msg.reply(
+      `Switched TTS voice to \`${updated.ttsVoice}\` (\`${updated.ttsEngine}\`).`,
+    )
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
+  if (action === 'speed') {
+    const speed = Number(args[1])
+    if (!Number.isFinite(speed) || speed < 0.5 || speed > 2.0) {
+      const cur = voiceManager.getEngineSettings()
+      const sent = await msg.reply(
+        `Usage: \`!agy voice speed <0.5-2.0>\` (current: \`${cur.ttsSpeed}\`).`,
+      )
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const updated = voiceManager.updateEngineSettings({ ttsSpeed: speed })
+    const sent = await msg.reply(`Updated voice TTS speed to \`${updated.ttsSpeed}x\`.`)
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
+  if (action === 'stop' || action === 'quiet') {
+    if (!msg.guild || !voiceManager.stopSpeaking(msg.guild.id)) {
+      const sent = await msg.reply('Not currently speaking in a voice channel.')
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const sent = await msg.reply('⏹️ Stopped current voice playback.')
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
+  if (action === 'mute' || action === 'pause') {
+    if (!msg.guild) {
+      const sent = await msg.reply('Not in a server voice channel.')
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const res = voiceManager.setMuted(msg.guild.id, true)
+    const sent = await msg.reply(res.message)
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
+  if (action === 'unmute' || action === 'resume') {
+    if (!msg.guild) {
+      const sent = await msg.reply('Not in a server voice channel.')
+      toolbox.noteSent(sent.id)
+      return true
+    }
+    const res = voiceManager.setMuted(msg.guild.id, false)
+    const sent = await msg.reply(res.message)
+    toolbox.noteSent(sent.id)
+    return true
+  }
+
+  // Default: status
+  const cfg = voiceManager.getEngineSettings()
+  const vs = msg.guild ? voiceManager.getStatus(msg.guild.id) : null
+  const lines = [
+    `**Voice Status** (${voiceManager.enabled ? (vs ? `connected to **${vs.voiceChannelName}**` : 'idle') : 'disabled'})`,
+    `- **STT**: \`faster-whisper\` (\`${cfg.sttModel}\`, local CPU int8)`,
+    `- **TTS**: \`${cfg.ttsEngine}\` (voice: \`${cfg.ttsVoice}\`, speed: \`${cfg.ttsSpeed}x\`)`,
+    vs
+      ? `- **Session**: bound to <#${vs.textChannelId}> | listening: ${vs.muted ? 'paused' : 'active'} | speaking: ${vs.speaking ? 'yes' : 'no'} | turns: ${vs.turnsHandled}`
+      : `- **Commands**: \`!join\`, \`!leave\`, \`!agy voice engine <kokoro|piper>\`, \`!agy voice voice <name>\`, \`!agy voice stop\`, \`!agy voice mute|unmute\``,
+  ]
+  const sent = await msg.reply(lines.join('\n'))
+  toolbox.noteSent(sent.id)
+  return true
+}
+
 async function handleCommand(msg: Message, text: string): Promise<boolean> {
+  const lower = text.trim().toLowerCase()
+  if (lower === '!join' || lower.startsWith('!join ')) {
+    return await handleVoiceJoin(msg)
+  }
+  if (lower === '!leave' || lower.startsWith('!leave ')) {
+    return await handleVoiceLeave(msg)
+  }
   if (!text.startsWith('!agy')) return false
   const parts = text.slice(4).trim().split(/\s+/).filter(Boolean)
   const sub = (parts[0] ?? 'help').toLowerCase()
   const chatId = msg.channelId
 
+  if (sub === 'join') return await handleVoiceJoin(msg)
+  if (sub === 'leave') return await handleVoiceLeave(msg)
+  if (sub === 'voice') return await handleVoiceSubcommand(msg, parts.slice(1))
+
   if (sub === 'help') {
     const sent = await msg.reply(
       [
         '**Antigravity Discord Bridge Commands**',
-        '- `!agy status` — Show conversation ID, CWD, permission mode, and active subagents',
+        '- `!join` / `!leave` — Join or leave your current Discord voice channel (local STT + TTS)',
+        '- `!agy voice [status|engine <kokoro|piper>|voice <name>|speed <n>|stop|mute|unmute]` — Manage live voice settings',
+        '- `!agy status` — Show conversation ID, CWD, permission mode, voice status, and active subagents',
         '- `!agy workers [all]` (or `!agy subagents`) — List active, queued, and recent subagents',
         '- `!agy reset` (or `!agy new`) — Start a fresh conversation and cancel channel subagents',
         '- `!agy stop [id|all]` — Cancel active turn, a specific subagent ID, or everything (`all`)',
@@ -711,6 +991,12 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
         ...activeLines,
         runtime.prWatchEnabled && prWatcher.size > 0
           ? `- **PR watches**: ${prWatcher.size} tracked (${prWatcher.getEntries(chatId).length} in this thread)`
+          : null,
+        msg.guild && voiceManager.getStatus(msg.guild.id)
+          ? (() => {
+              const vs = voiceManager.getStatus(msg.guild.id)!
+              return `- **Voice**: connected to **${vs.voiceChannelName}** (STT \`${vs.sttModel}\`, TTS \`${vs.ttsEngine}/${vs.ttsVoice}\`, ${vs.muted ? 'muted' : 'listening'})`
+            })()
           : null,
         authAlerts.isExpired
           ? `- **Auth**: ⚠️ expired — run \`agy\` interactively on the host to sign back in`
@@ -882,9 +1168,12 @@ client.once('clientReady', readyClient => {
   const prWatchMode = runtime.prWatchEnabled
     ? `on (webhook${runtime.prWatchIntervalMs > 0 ? `+poll ${Math.round(runtime.prWatchIntervalMs / 1000)}s` : '-only'}, ${prWatcher.size} tracked)`
     : 'off'
+  const voiceMode = voiceConfig.enabled
+    ? `on (stt=${voiceConfig.sttModel}, tts=${voiceConfig.ttsEngine}/${voiceConfig.ttsVoice})`
+    : 'off'
   prWatcher.start()
   console.log(
-    `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | PRWatch: ${prWatchMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
+    `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | Voice: ${voiceMode} | PRWatch: ${prWatchMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
   )
   console.log(`[bridge] Discord MCP server listening on ${mcpBridge.url}`)
   dashboard?.requestRender()
@@ -902,6 +1191,10 @@ client.on('threadUpdate', (_oldThread, newThread) => {
 
 client.on('threadDelete', thread => {
   prWatcher.untrackThread(thread.id)
+})
+
+client.on('voiceStateUpdate', (oldState, newState) => {
+  voiceManager.handleVoiceStateUpdate(oldState, newState)
 })
 
 client.on('messageCreate', msg => {
@@ -1143,6 +1436,7 @@ function shutdown(signal: string): void {
   shuttingDown = true
   dashboard?.stop()
   console.log(`[bridge] Received ${signal}, shutting down...`)
+  voiceManager.disposeAll()
   prWatcher.stop()
   discordStatusBoard.dispose()
   subagents.disposeAll()
