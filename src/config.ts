@@ -94,9 +94,16 @@ export interface RuntimeConfig {
   subagentStallTimeoutMs: number
   turnStallTimeoutMs: number
   subagentThreads: SubagentThreadMode
+  subagentLiveFeed: boolean
+  subagentLiveFeedIntervalMs: number
   discordLiveStatus: boolean
   dashboardMode: DashboardMode
   idleTimeoutMs: number
+  prewarmSessions: boolean
+  prewarmChannels: string[]
+  prewarmMaxChannels: number
+  streamReplies: boolean
+  streamEditIntervalMs: number
   staticMode: boolean
   autoDownloadAttachments: boolean
   streamLog: boolean
@@ -113,6 +120,10 @@ export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 export const MAX_PENDING_PAIRINGS = 3
 export const MAX_PAIRING_REPLIES = 2
 export const PAIRING_TTL_MS = 60 * 60 * 1000
+export const DEFAULT_IDLE_TIMEOUT_MS = 4 * 60 * 60 * 1000
+export const DEFAULT_PREWARM_MAX_CHANNELS = 3
+export const DEFAULT_STREAM_EDIT_INTERVAL_MS = 700
+export const DEFAULT_SUBAGENT_LIVE_FEED_INTERVAL_MS = 2500
 
 export function getStateDir(): string {
   const override = process.env.DISCORD_STATE_DIR ?? process.env.AGY_DISCORD_STATE_DIR
@@ -214,8 +225,31 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     ? (rawPerm as PermissionMode)
     : 'always-proceed'
 
-  const idleRaw = Number(process.env.AGY_IDLE_TIMEOUT_MS ?? 30 * 60 * 1000)
-  const idleTimeoutMs = Number.isFinite(idleRaw) && idleRaw >= 0 ? idleRaw : 30 * 60 * 1000
+  const idleRaw = Number(process.env.AGY_IDLE_TIMEOUT_MS ?? DEFAULT_IDLE_TIMEOUT_MS)
+  const idleTimeoutMs =
+    Number.isFinite(idleRaw) && idleRaw >= 0 ? idleRaw : DEFAULT_IDLE_TIMEOUT_MS
+
+  const prewarmSessions =
+    process.env.AGY_PREWARM_SESSIONS !== 'false' && process.env.AGY_PREWARM_SESSIONS !== '0'
+  const prewarmChannels = (process.env.AGY_PREWARM_CHANNELS ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+  const prewarmMaxRaw = Number(process.env.AGY_PREWARM_MAX ?? DEFAULT_PREWARM_MAX_CHANNELS)
+  const prewarmMaxChannels =
+    Number.isFinite(prewarmMaxRaw) && prewarmMaxRaw >= 1
+      ? Math.floor(prewarmMaxRaw)
+      : DEFAULT_PREWARM_MAX_CHANNELS
+
+  const streamReplies =
+    process.env.AGY_STREAM_REPLIES !== 'false' && process.env.AGY_STREAM_REPLIES !== '0'
+  const streamEditRaw = Number(
+    process.env.AGY_STREAM_EDIT_INTERVAL_MS ?? DEFAULT_STREAM_EDIT_INTERVAL_MS,
+  )
+  const streamEditIntervalMs =
+    Number.isFinite(streamEditRaw) && streamEditRaw >= 250 && streamEditRaw <= 5000
+      ? Math.floor(streamEditRaw)
+      : DEFAULT_STREAM_EDIT_INTERVAL_MS
 
   const maxSubagentsRaw = Number(process.env.AGY_MAX_SUBAGENTS ?? 4)
   const maxSubagents =
@@ -255,6 +289,17 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     rawThreads === 'off' || rawThreads === 'false' || rawThreads === '0' || rawThreads === 'never'
       ? 'off'
       : 'auto'
+  const subagentLiveFeed =
+    process.env.AGY_SUBAGENT_LIVE_FEED !== 'false' && process.env.AGY_SUBAGENT_LIVE_FEED !== '0'
+  const subagentLiveFeedIntervalRaw = Number(
+    process.env.AGY_SUBAGENT_LIVE_FEED_INTERVAL_MS ?? DEFAULT_SUBAGENT_LIVE_FEED_INTERVAL_MS,
+  )
+  const subagentLiveFeedIntervalMs =
+    Number.isFinite(subagentLiveFeedIntervalRaw) &&
+    subagentLiveFeedIntervalRaw >= 1000 &&
+    subagentLiveFeedIntervalRaw <= 15_000
+      ? Math.floor(subagentLiveFeedIntervalRaw)
+      : DEFAULT_SUBAGENT_LIVE_FEED_INTERVAL_MS
   const discordLiveStatus =
     process.env.AGY_DISCORD_LIVE_STATUS !== 'false' && process.env.AGY_DISCORD_LIVE_STATUS !== '0'
   const rawDashboard = (process.env.AGY_DASHBOARD ?? 'auto').trim().toLowerCase()
@@ -305,9 +350,16 @@ export function loadRuntimeConfig(stateDir = getStateDir()): RuntimeConfig {
     subagentStallTimeoutMs,
     turnStallTimeoutMs,
     subagentThreads,
+    subagentLiveFeed,
+    subagentLiveFeedIntervalMs,
     discordLiveStatus,
     dashboardMode,
     idleTimeoutMs,
+    prewarmSessions,
+    prewarmChannels,
+    prewarmMaxChannels,
+    streamReplies,
+    streamEditIntervalMs,
     staticMode: process.env.DISCORD_ACCESS_MODE === 'static',
     autoDownloadAttachments: process.env.DISCORD_AUTO_DOWNLOAD_ATTACHMENTS === 'true',
     streamLog: process.env.AGY_STREAM_LOG !== 'false' && process.env.AGY_STREAM_LOG !== '0',

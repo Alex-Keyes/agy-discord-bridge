@@ -32,6 +32,9 @@ export interface AgyStepUpdate {
   state?: string
   text_delta?: string
   thinking_delta?: string
+  thought_delta?: string
+  thinking?: string
+  thought?: string
   tool_name?: string
   tool_info?: AgyToolInfo
   subagent_info?: AgySubagentInfo

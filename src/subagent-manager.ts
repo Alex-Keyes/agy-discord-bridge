@@ -20,6 +20,7 @@ import {
   TerminalStreamLogger,
   formatToolSummary,
 } from './stream-logger.ts'
+import { SubagentLiveFeed } from './subagent-live-feed.ts'
 
 export type SubagentStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 
@@ -88,6 +89,7 @@ interface ActiveWorker {
   proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>
   workerDir: string
   logger: TerminalStreamLogger
+  liveFeed?: SubagentLiveFeed
   textBuffer: string
   stderrLines: string[]
   settled: boolean
@@ -107,6 +109,8 @@ export interface SubagentManagerDeps {
   deliverText(chatId: string, text: string, replyTo?: string): Promise<void>
   deliverError(chatId: string, text: string, replyTo?: string): Promise<void>
   deliverNotice?(chatId: string, text: string): Promise<void>
+  sendProgressMessage?(chatId: string, content: string): Promise<string | null>
+  editProgressMessage?(chatId: string, messageId: string, content: string): Promise<boolean>
   startTyping?(chatId: string): () => void
   onAuthRequired?(chatId: string, err: AgyAuthRequiredError): void
   onAuthRecovered?(): void
@@ -114,6 +118,7 @@ export interface SubagentManagerDeps {
   onWorkerCompleted?(record: SubagentRecord): void
   createLogWriter?(record: SubagentRecord): (chunk: string) => void
   spawnProcess?(cmd: string[], cwd: string): Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+  brainDir?: string
 }
 
 const MAX_RECENT_HISTORY = 30
@@ -501,6 +506,7 @@ export class SubagentManager implements SubagentToolHandler {
   disposeAll(): void {
     this.queue.length = 0
     for (const worker of [...this.active.values()]) {
+      worker.liveFeed?.dispose()
       this.cleanupWorkerProcess(worker)
       this.active.delete(worker.record.id)
     }
@@ -594,6 +600,7 @@ export class SubagentManager implements SubagentToolHandler {
       enabled: this.deps.runtime.streamLog,
       showThinking: this.deps.runtime.showThinking,
       ...(customWrite ? { write: customWrite, color: true } : {}),
+      ...(this.deps.brainDir ? { brainDir: this.deps.brainDir } : {}),
     })
 
     const defaults = this.deps.getChatDefaults(record.chatId)
@@ -604,11 +611,37 @@ export class SubagentManager implements SubagentToolHandler {
       preview: record.task,
     })
 
+    const useLiveFeed = Boolean(
+      record.threadId &&
+        this.deps.runtime.subagentLiveFeed &&
+        this.deps.sendProgressMessage &&
+        this.deps.editProgressMessage,
+    )
+
+    const liveFeed =
+      useLiveFeed && record.threadId && this.deps.sendProgressMessage && this.deps.editProgressMessage
+        ? new SubagentLiveFeed({
+            subagentId: record.id,
+            role: record.role,
+            threadId: record.threadId,
+            cwd: record.cwd,
+            startedAt: record.startedAt,
+            minEditIntervalMs: this.deps.runtime.subagentLiveFeedIntervalMs,
+            brainDir: this.deps.brainDir,
+            sendMessage: this.deps.sendProgressMessage,
+            editMessage: this.deps.editProgressMessage,
+            onError: err => {
+              console.error(`[subagent:${record.id}] live feed update failed:`, err)
+            },
+          })
+        : undefined
+
     const worker: ActiveWorker = {
       record,
       proc,
       workerDir,
       logger,
+      liveFeed,
       textBuffer: '',
       stderrLines: [],
       settled: false,
@@ -645,7 +678,13 @@ export class SubagentManager implements SubagentToolHandler {
       return
     }
 
-    if (record.threadId) {
+    if (worker.liveFeed) {
+      this.trackDelivery(
+        worker.liveFeed.start().catch(err => {
+          console.error(`[subagent:${record.id}] live feed start failed:`, err)
+        }),
+      )
+    } else if (record.threadId) {
       const ack = formatThreadStartAck(record)
       const sendAck = this.deps.deliverNotice
         ? this.deps.deliverNotice(record.threadId, ack)
@@ -763,6 +802,7 @@ export class SubagentManager implements SubagentToolHandler {
       if (init.conversation_id) {
         worker.record.conversationId = init.conversation_id
         worker.logger.attachConversation(init.conversation_id, false)
+        worker.liveFeed?.attachConversation(init.conversation_id)
       }
       return
     }
@@ -776,6 +816,7 @@ export class SubagentManager implements SubagentToolHandler {
         worker.record.lastActivityAt = Date.now()
         worker.logger.onStepUpdate(update)
         this.updateWorkerActivity(worker.record, update)
+        worker.liveFeed?.onStepUpdate(update)
       }
       if (update?.step_type === 'agent_response' && typeof update.text_delta === 'string') {
         worker.textBuffer += update.text_delta
@@ -871,9 +912,21 @@ export class SubagentManager implements SubagentToolHandler {
 
       this.recordCompletion(worker.record)
 
+      const finalizeFeed = worker.liveFeed
+        ? worker.liveFeed
+            .finalize('completed', {
+              durationSeconds: worker.record.durationSeconds,
+              summary: worker.record.summary,
+              toolCount: worker.record.toolCount,
+            })
+            .catch(err => {
+              console.error(`[subagent:${worker.record.id}] live feed finalize failed:`, err)
+            })
+        : null
+
       if (!suppress) {
         const body = text.trim() || '(subagent completed with no text output)'
-        this.trackDelivery(
+        const deliver = () =>
           this.deps
             .deliverText(worker.record.deliveryChatId, body, worker.record.deliveryReplyTo)
             .then(() => {
@@ -881,12 +934,17 @@ export class SubagentManager implements SubagentToolHandler {
             })
             .catch(err => {
               console.error(`[subagent:${worker.record.id}] delivery failed:`, err)
-            }),
-        )
-      } else if (worker.record.repliedViaTool) {
-        worker.logger.onDeliveryOutcome(`replied via Discord tool (${worker.record.id})`)
+            })
+        this.trackDelivery(finalizeFeed ? finalizeFeed.then(deliver) : deliver())
       } else {
-        worker.logger.onDeliveryOutcome(`silent (NO_REPLY) (${worker.record.id})`, true)
+        if (finalizeFeed) {
+          this.trackDelivery(finalizeFeed)
+        }
+        if (worker.record.repliedViaTool) {
+          worker.logger.onDeliveryOutcome(`replied via Discord tool (${worker.record.id})`)
+        } else {
+          worker.logger.onDeliveryOutcome(`silent (NO_REPLY) (${worker.record.id})`, true)
+        }
       }
     } else if (outcome === 'failed') {
       const errMsg = details.error || 'unknown subagent error'
@@ -895,18 +953,47 @@ export class SubagentManager implements SubagentToolHandler {
       this.recordCompletion(worker.record)
       worker.logger.onDeliveryOutcome(`failed (${worker.record.id}): ${summarizeText(errMsg, 80)}`)
 
+      const finalizeFeed = worker.liveFeed
+        ? worker.liveFeed
+            .finalize('failed', {
+              durationSeconds: worker.record.durationSeconds,
+              error: errMsg,
+              summary: worker.record.summary,
+              toolCount: worker.record.toolCount,
+            })
+            .catch(err => {
+              console.error(`[subagent:${worker.record.id}] live feed finalize failed:`, err)
+            })
+        : null
+
       if (details.notifyDiscord) {
         const notice = `Subagent \`${worker.record.id}\` (${worker.record.role}) failed:\n\`\`\`\n${errMsg.slice(0, 1200)}\n\`\`\``
-        this.trackDelivery(
+        const deliver = () =>
           this.deps
             .deliverError(worker.record.deliveryChatId, notice, worker.record.deliveryReplyTo)
-            .catch(() => {}),
-        )
+            .catch(() => {})
+        this.trackDelivery(finalizeFeed ? finalizeFeed.then(deliver) : deliver())
+      } else if (finalizeFeed) {
+        this.trackDelivery(finalizeFeed)
       }
     } else {
       worker.record.summary = details.summary ?? 'Cancelled'
       this.recordCompletion(worker.record)
       worker.logger.onDeliveryOutcome(`cancelled (${worker.record.id})`, true)
+
+      if (worker.liveFeed) {
+        this.trackDelivery(
+          worker.liveFeed
+            .finalize('cancelled', {
+              durationSeconds: worker.record.durationSeconds,
+              summary: worker.record.summary,
+              toolCount: worker.record.toolCount,
+            })
+            .catch(err => {
+              console.error(`[subagent:${worker.record.id}] live feed finalize failed:`, err)
+            }),
+        )
+      }
     }
 
     this.deps.onWorkerCompleted?.(worker.record)
@@ -922,7 +1009,7 @@ export class SubagentManager implements SubagentToolHandler {
 
   private updateWorkerActivity(record: SubagentRecord, update: AgyStepUpdate): void {
     let next = record.currentActivity
-    if (update.step_type === 'tool') {
+    if (update.step_type === 'tool' || update.step_type === 'tool_call') {
       const name = update.tool_name || update.tool_info?.name || 'tool'
       if (update.state === 'ACTIVE') {
         record.toolCount += 1
@@ -944,7 +1031,9 @@ export class SubagentManager implements SubagentToolHandler {
       }
     } else if (update.step_type === 'agent_response') {
       if (update.text_delta) next = '✍ writing response'
-      else if (update.thinking_delta) next = '💭 thinking'
+      else if (update.thinking_delta || update.thought_delta) next = '💭 thinking'
+    } else if (update.thinking_delta || update.thought_delta) {
+      next = '💭 thinking'
     }
     if (next !== record.currentActivity) {
       record.currentActivity = next

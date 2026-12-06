@@ -11,7 +11,7 @@ import {
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { join, resolve } from 'path'
-import { AgySessionManager } from './agy-session.ts'
+import { AgySessionManager, selectPrewarmChannels } from './agy-session.ts'
 import {
   AUTH_RELOGIN_HINT,
   type AgyAuthRequiredError,
@@ -49,6 +49,10 @@ import {
   shouldObserveExternalBotThreadMessage,
   shouldObserveUnmentionedThreadMessage,
 } from './pr-watcher.ts'
+import {
+  StreamingReplyController,
+  type StreamedMessageHandle,
+} from './reply-streamer.ts'
 import {
   evaluateGroupPolicy,
   needsMentionCheck,
@@ -318,6 +322,23 @@ function startChannelTyping(chatId: string): () => void {
   }
 }
 
+async function sendLiveMessage(chatId: string, content: string): Promise<string | null> {
+  const ch = await toolbox.fetchAllowedChannel(chatId)
+  if (!isSendable(ch)) return null
+  const sent = await ch.send({ content, allowedMentions: { parse: [] } })
+  if (sent?.id) {
+    toolbox.noteSent(sent.id)
+    return sent.id
+  }
+  return null
+}
+
+async function editLiveMessage(chatId: string, messageId: string, content: string): Promise<boolean> {
+  const ch = await toolbox.fetchAllowedChannel(chatId)
+  await ch.messages.edit(messageId, { content, allowedMentions: { parse: [] } })
+  return true
+}
+
 subagents = new SubagentManager({
   runtime,
   createWorkerRuntimeDir: id => mcpBridge.createWorkerRuntimeDir(id),
@@ -341,6 +362,8 @@ subagents = new SubagentManager({
     const sent = await ch.send({ content: text, allowedMentions: { parse: [] } })
     if (sent?.id) toolbox.noteSent(sent.id)
   },
+  sendProgressMessage: sendLiveMessage,
+  editProgressMessage: editLiveMessage,
   startTyping: chatId => startChannelTyping(chatId),
   onAuthRequired: notifyAuthRequired,
   onAuthRecovered: notifyAuthRecovered,
@@ -364,22 +387,8 @@ subagents = new SubagentManager({
 discordStatusBoard = new DiscordSubagentStatusBoard({
   enabled: runtime.subagentsEnabled && runtime.discordLiveStatus,
   subagents,
-  sendStatusMessage: async (chatId, content) => {
-    const ch = await toolbox.fetchAllowedChannel(chatId)
-    if (!isSendable(ch)) return null
-    const sent = await ch.send({ content, allowedMentions: { parse: [] } })
-    if (sent?.id) {
-      toolbox.noteSent(sent.id)
-      return sent.id
-    }
-    return null
-  },
-  editStatusMessage: async (chatId, messageId, content) => {
-    const ch = await toolbox.fetchAllowedChannel(chatId)
-    const existing = await ch.messages.fetch(messageId)
-    await existing.edit({ content, allowedMentions: { parse: [] } })
-    return true
-  },
+  sendStatusMessage: sendLiveMessage,
+  editStatusMessage: editLiveMessage,
 })
 
 toolbox.setSubagentHandler(runtime.subagentsEnabled ? subagents : null)
@@ -985,6 +994,8 @@ async function handleCommand(msg: Message, text: string): Promise<boolean> {
         `**Status** (${statusHeader})`,
         `- **CWD**: \`${st.cwd}\``,
         `- **Permission mode**: \`${st.permissionMode}\``,
+        `- **Model**: coordinator \`${runtime.coordinatorModel ?? runtime.model ?? 'default'}\` (${runtime.coordinatorEffort ?? 'default'}) | subagents \`${runtime.subagentModel ?? runtime.model ?? 'default'}\` (${runtime.subagentEffort ?? 'default'})`,
+        `- **Reply streaming**: ${runtime.streamReplies ? `on (${runtime.streamEditIntervalMs}ms)` : 'off'} | **Idle timeout**: ${runtime.idleTimeoutMs > 0 ? formatDurationShort(runtime.idleTimeoutMs / 1000) : 'never'}`,
         `- **Conversation**: \`${st.conversationId ?? 'new'}\``,
         `- **Queued turns**: ${st.queued}`,
         `- **Subagents**: ${runtime.subagentsEnabled ? `${saAll.running.length}/${saAll.maxConcurrent} running (${saChat.running.length} in this chat, ${saAll.queued.length} queued)` : 'disabled'}`,
@@ -1163,7 +1174,7 @@ client.once('clientReady', readyClient => {
         : 'live'
       : 'off'
   const subagentMode = runtime.subagentsEnabled
-    ? `on (max ${runtime.maxSubagents}, coord=${runtime.coordinatorEffort ?? 'default'}, worker=${runtime.subagentEffort ?? 'default'}, threads=${runtime.subagentThreads}, liveStatus=${runtime.discordLiveStatus})`
+    ? `on (max ${runtime.maxSubagents}, coord=${runtime.coordinatorModel ?? runtime.model ?? 'default'}/${runtime.coordinatorEffort ?? 'default'}, worker=${runtime.subagentModel ?? runtime.model ?? 'default'}/${runtime.subagentEffort ?? 'default'}, threads=${runtime.subagentThreads}, liveFeed=${runtime.subagentLiveFeed}, liveStatus=${runtime.discordLiveStatus})`
     : 'off'
   const prWatchMode = runtime.prWatchEnabled
     ? `on (webhook${runtime.prWatchIntervalMs > 0 ? `+poll ${Math.round(runtime.prWatchIntervalMs / 1000)}s` : '-only'}, ${prWatcher.size} tracked)`
@@ -1171,11 +1182,33 @@ client.once('clientReady', readyClient => {
   const voiceMode = voiceConfig.enabled
     ? `on (stt=${voiceConfig.sttModel}, tts=${voiceConfig.ttsEngine}/${voiceConfig.ttsVoice})`
     : 'off'
+  const replyStreamMode = runtime.streamReplies ? `on (${runtime.streamEditIntervalMs}ms)` : 'off'
   prWatcher.start()
   console.log(
-    `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | Voice: ${voiceMode} | PRWatch: ${prWatchMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
+    `[bridge] State: ${stateDir} | CWD: ${runtime.defaultCwd} | Mode: ${runtime.permissionMode} | Subagents: ${subagentMode} | ReplyStream: ${replyStreamMode} | Voice: ${voiceMode} | PRWatch: ${prWatchMode} | Stream: ${streamMode} | Static: ${runtime.staticMode} | Channels: ${groupCount}`,
   )
   console.log(`[bridge] Discord MCP server listening on ${mcpBridge.url}`)
+  if (runtime.prewarmSessions) {
+    const prewarmTargets = selectPrewarmChannels(access.groups, sessions.getSavedSessions(), {
+      explicitChannels: runtime.prewarmChannels,
+      maxChannels: runtime.prewarmMaxChannels,
+    })
+    if (prewarmTargets.length > 0) {
+      const warmed = sessions.prewarm(prewarmTargets, chatId => {
+        const cached = readyClient.channels.cache.get(chatId)
+        const label =
+          cached && 'name' in cached && typeof cached.name === 'string' && cached.name
+            ? `#${cached.name}`
+            : chatId
+        channelLabels.set(chatId, label)
+        return label
+      })
+      if (warmed.length > 0) {
+        const labels = warmed.map(id => channelLabels.get(id) ?? id).join(', ')
+        console.log(`[bridge] Pre-warmed ${warmed.length} session(s): ${labels}`)
+      }
+    }
+  }
   dashboard?.requestRender()
 })
 
@@ -1279,6 +1312,7 @@ async function handleInbound(msg: Message): Promise<void> {
   // Typing indicator loop while agy works (runs in dynamic mode too so users can see the message was received)
   let typingTimer: ReturnType<typeof setInterval> | null = null
   let busyNoticeTimer: ReturnType<typeof setTimeout> | null = null
+  let streamer: StreamingReplyController | null = null
   if (isSendable(msg.channel)) {
     void msg.channel.sendTyping().catch(() => {})
     typingTimer = setInterval(() => {
@@ -1372,6 +1406,44 @@ async function handleInbound(msg: Message): Promise<void> {
       }
     }
 
+    if (runtime.streamReplies) {
+      const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
+      const chunkMode = access.chunkMode ?? 'newline'
+      const replyMode = access.replyToMode ?? 'first'
+      streamer = new StreamingReplyController({
+        chunkLimit: limit,
+        chunkMode,
+        editIntervalMs: runtime.streamEditIntervalMs,
+        sendChunk: async (content, chunkIndex): Promise<StreamedMessageHandle | null> => {
+          const shouldReplyTo = replyMode !== 'off' && (replyMode === 'all' || chunkIndex === 0)
+          let sent: Message | null = null
+          if (shouldReplyTo) {
+            sent = await msg.reply({ content, allowedMentions: { repliedUser: false } })
+          } else if (isSendable(msg.channel)) {
+            sent = (await msg.channel.send(content)) as Message
+          }
+          if (!sent?.id) return null
+          toolbox.noteSent(sent.id)
+          const sentRef = sent
+          return {
+            id: sentRef.id,
+            edit: async nextContent => {
+              await sentRef.edit({
+                content: nextContent,
+                allowedMentions: { repliedUser: false },
+              })
+            },
+            delete: async () => {
+              await sentRef.delete()
+            },
+          }
+        },
+        onError: err => {
+          console.warn(`[bridge] Stream reply update warning for ${msg.channelId}:`, err)
+        },
+      })
+    }
+
     const turnResult = await session.send(
       prompt,
       {
@@ -1387,6 +1459,10 @@ async function handleInbound(msg: Message): Promise<void> {
             busyNoticeTimer = null
           }
         },
+        onTextDelta: streamer
+          ? (delta, stepIndex) => streamer!.onTextDelta(delta, stepIndex)
+          : undefined,
+        onRepliedViaTool: streamer ? () => streamer!.abort() : undefined,
       },
     )
 
@@ -1397,14 +1473,27 @@ async function handleInbound(msg: Message): Promise<void> {
       })
     ) {
       const text = turnResult.response.trim() || '(completed with no text output)'
-      await sendFallbackReply(msg, text, access)
-      session.logDeliveryOutcome('posted to Discord')
+      if (streamer) {
+        const outcome = await streamer.finalize(text)
+        if (msg.channel.isThread()) {
+          prWatcher.observeText(msg.channelId, text, { parentChannelId: msg.channel.parentId })
+        }
+        session.logDeliveryOutcome(
+          outcome.usedStreaming ? 'streamed to Discord' : 'posted to Discord',
+        )
+      } else {
+        await sendFallbackReply(msg, text, access)
+        session.logDeliveryOutcome('posted to Discord')
+      }
     } else if (turnResult.repliedViaTool) {
+      streamer?.abort()
       session.logDeliveryOutcome('replied via Discord tool')
     } else {
+      streamer?.abort()
       session.logDeliveryOutcome('silent (NO_REPLY)', true)
     }
   } catch (err) {
+    streamer?.abort()
     const errMsg = err instanceof Error ? err.message : String(err)
     console.error(`[bridge] Error handling message ${msg.id}:`, errMsg)
     if (!isDynamicAmbient) {
@@ -1425,6 +1514,7 @@ async function handleInbound(msg: Message): Promise<void> {
       }
     }
   } finally {
+    streamer?.abort()
     if (busyNoticeTimer) clearTimeout(busyNoticeTimer)
     if (typingTimer) clearInterval(typingTimer)
   }

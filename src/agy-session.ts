@@ -9,6 +9,7 @@ import {
   ensureStateDir,
   getStateDir,
   getStatePaths,
+  type GroupPolicy,
   type PermissionMode,
   type RuntimeConfig,
 } from './config.ts'
@@ -85,16 +86,72 @@ export interface TurnResult {
 export interface SendTurnOptions {
   /** Invoked right when this turn is dequeued and sent to `agy`. */
   onStart?: () => void
+  /** Invoked whenever `agy` streams an `agent_response` text delta during this turn. */
+  onTextDelta?: (delta: string, stepIndex?: number) => void
+  /** Invoked immediately if the agent calls the `discord` MCP `reply` tool during this turn. */
+  onRepliedViaTool?: () => void
 }
 
 interface PendingTurn {
   prompt: string
   displayMeta?: TurnDisplayMeta
   onStart?: () => void
+  onTextDelta?: (delta: string, stepIndex?: number) => void
+  onRepliedViaTool?: () => void
   resolve: (result: TurnResult) => void
   reject: (err: Error) => void
   textBuffer: string
   repliedViaTool: boolean
+}
+
+/**
+ * Selects which channel sessions to pre-warm at bridge startup so primary
+ * channels avoid cold-start CLI/MCP latency on the first message.
+ */
+export function selectPrewarmChannels(
+  groups: Record<string, GroupPolicy>,
+  savedSessions: Readonly<Record<string, SavedSession>>,
+  options?: { explicitChannels?: string[]; maxChannels?: number },
+): string[] {
+  const explicit = (options?.explicitChannels ?? []).map(s => s.trim()).filter(Boolean)
+  if (explicit.length > 0) {
+    return [...new Set(explicit)]
+  }
+
+  const maxChannels = Math.max(0, Math.floor(options?.maxChannels ?? 3))
+  if (maxChannels === 0) return []
+
+  const channelIds = Object.keys(groups)
+  if (channelIds.length === 0) return []
+
+  const scored = channelIds.map(id => {
+    const policy = groups[id]!
+    const saved = savedSessions[id]
+    const updatedMs = saved?.updatedAt ? Date.parse(saved.updatedAt) : Number.NaN
+    const hasRecentSession = Number.isFinite(updatedMs)
+    const isDedicated = policy.requireMention === false
+    return {
+      id,
+      hasRecentSession,
+      updatedMs: hasRecentSession ? updatedMs : -1,
+      isDedicated,
+    }
+  })
+
+  scored.sort((a, b) => {
+    if (a.hasRecentSession !== b.hasRecentSession) {
+      return a.hasRecentSession ? -1 : 1
+    }
+    if (a.hasRecentSession && b.hasRecentSession && a.updatedMs !== b.updatedMs) {
+      return b.updatedMs - a.updatedMs
+    }
+    if (a.isDedicated !== b.isDedicated) {
+      return a.isDedicated ? -1 : 1
+    }
+    return a.id.localeCompare(b.id)
+  })
+
+  return scored.slice(0, maxChannels).map(s => s.id)
 }
 
 function loadStore(stateDir: string): SessionStore {
@@ -218,6 +275,31 @@ class ChatSession {
     if (this.activeTurn) {
       this.activeTurn.repliedViaTool = true
       this.noteActivity()
+      try {
+        this.activeTurn.onRepliedViaTool?.()
+      } catch {}
+    }
+  }
+
+  /**
+   * Spawns the underlying `agy` process early (before a message arrives) so the
+   * first message avoids CLI/MCP cold-start latency.
+   */
+  prewarm(channelLabel?: string): boolean {
+    if (channelLabel && !this.channelLabel) {
+      this.channelLabel = channelLabel
+    }
+    if (this.proc !== null) return false
+    try {
+      this.ensureProcess()
+      if (!this.activeTurn && this.queue.length === 0) {
+        this.armIdleTimer()
+      }
+      this.onStateChange?.()
+      return true
+    } catch (err) {
+      console.warn(`[agy:${this.chatId}] Pre-warm failed:`, err)
+      return false
     }
   }
 
@@ -258,6 +340,8 @@ class ChatSession {
         prompt,
         displayMeta,
         onStart: options?.onStart,
+        onTextDelta: options?.onTextDelta,
+        onRepliedViaTool: options?.onRepliedViaTool,
         resolve,
         reject,
         textBuffer: '',
@@ -428,8 +512,9 @@ class ChatSession {
     if (this.proc) return this.proc
 
     const args = this.buildArgs()
+    const modelLabel = this.runtime.coordinatorModel ?? this.runtime.model ?? 'default'
     console.log(
-      `[agy:${this.chatId}] Spawning ${this.runtime.agyBin} in ${this.cwd} (mode=${this.permissionMode}, resume=${this.conversationId ?? 'new'})`,
+      `[agy:${this.chatId}] Spawning ${this.runtime.agyBin} in ${this.cwd} (model=${modelLabel}, mode=${this.permissionMode}, resume=${this.conversationId ?? 'new'})`,
     )
 
     this.stderrLines = []
@@ -639,9 +724,13 @@ class ChatSession {
       if (
         this.activeTurn &&
         update?.step_type === 'agent_response' &&
-        typeof update.text_delta === 'string'
+        typeof update.text_delta === 'string' &&
+        update.text_delta.length > 0
       ) {
         this.activeTurn.textBuffer += update.text_delta
+        try {
+          this.activeTurn.onTextDelta?.(update.text_delta, update.step_index)
+        } catch {}
       }
       return
     }
@@ -834,6 +923,27 @@ export class AgySessionManager {
 
   getAllStatuses(): ChatSessionStatus[] {
     return [...this.sessions.values()].map(s => s.getStatus())
+  }
+
+  getSavedSessions(): Readonly<Record<string, SavedSession>> {
+    return this.store
+  }
+
+  /**
+   * Pre-warms `agy` processes for the given chat IDs so the first message skips
+   * cold-start CLI/MCP boot latency. Returns the chat IDs that were started.
+   */
+  prewarm(chatIds: string[], getChannelLabel?: (chatId: string) => string | undefined): string[] {
+    const warmed: string[] = []
+    for (const rawId of chatIds) {
+      const chatId = rawId.trim()
+      if (!chatId) continue
+      const session = this.get(chatId)
+      if (session.prewarm(getChannelLabel?.(chatId))) {
+        warmed.push(chatId)
+      }
+    }
+    return warmed
   }
 
   /**

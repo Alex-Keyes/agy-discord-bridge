@@ -150,13 +150,24 @@ describe('security guards and token storage', () => {
     const keys = [
       'DISCORD_BOT_TOKEN',
       'AGY_SUBAGENTS',
+      'AGY_MODEL',
+      'AGY_COORDINATOR_MODEL',
+      'AGY_SUBAGENT_MODEL',
       'AGY_EFFORT',
       'AGY_COORDINATOR_EFFORT',
       'AGY_SUBAGENT_EFFORT',
+      'AGY_IDLE_TIMEOUT_MS',
+      'AGY_PREWARM_SESSIONS',
+      'AGY_PREWARM_CHANNELS',
+      'AGY_PREWARM_MAX',
+      'AGY_STREAM_REPLIES',
+      'AGY_STREAM_EDIT_INTERVAL_MS',
       'AGY_SUBAGENT_TIMEOUT_MS',
       'AGY_SUBAGENT_STALL_TIMEOUT_MS',
       'AGY_TURN_STALL_TIMEOUT_MS',
       'AGY_SUBAGENT_THREADS',
+      'AGY_SUBAGENT_LIVE_FEED',
+      'AGY_SUBAGENT_LIVE_FEED_INTERVAL_MS',
       'AGY_DISCORD_LIVE_STATUS',
       'AGY_DASHBOARD',
       'AGY_PR_WATCH',
@@ -168,13 +179,24 @@ describe('security guards and token storage', () => {
     try {
       process.env.DISCORD_BOT_TOKEN = 'test-token'
       delete process.env.AGY_SUBAGENTS
+      delete process.env.AGY_MODEL
+      delete process.env.AGY_COORDINATOR_MODEL
+      delete process.env.AGY_SUBAGENT_MODEL
       delete process.env.AGY_EFFORT
       delete process.env.AGY_COORDINATOR_EFFORT
       delete process.env.AGY_SUBAGENT_EFFORT
+      delete process.env.AGY_IDLE_TIMEOUT_MS
+      delete process.env.AGY_PREWARM_SESSIONS
+      delete process.env.AGY_PREWARM_CHANNELS
+      delete process.env.AGY_PREWARM_MAX
+      delete process.env.AGY_STREAM_REPLIES
+      delete process.env.AGY_STREAM_EDIT_INTERVAL_MS
       delete process.env.AGY_SUBAGENT_TIMEOUT_MS
       delete process.env.AGY_SUBAGENT_STALL_TIMEOUT_MS
       delete process.env.AGY_TURN_STALL_TIMEOUT_MS
       delete process.env.AGY_SUBAGENT_THREADS
+      delete process.env.AGY_SUBAGENT_LIVE_FEED
+      delete process.env.AGY_SUBAGENT_LIVE_FEED_INTERVAL_MS
       delete process.env.AGY_DISCORD_LIVE_STATUS
       delete process.env.AGY_DASHBOARD
       delete process.env.AGY_PR_WATCH
@@ -184,12 +206,22 @@ describe('security guards and token storage', () => {
 
       const cfg = loadRuntimeConfig(dir)
       expect(cfg.subagentsEnabled).toBe(true)
+      expect(cfg.coordinatorModel).toBeUndefined()
+      expect(cfg.subagentModel).toBeUndefined()
       expect(cfg.coordinatorEffort).toBe('low')
       expect(cfg.subagentEffort).toBe('high')
+      expect(cfg.idleTimeoutMs).toBe(4 * 60 * 60 * 1000)
+      expect(cfg.prewarmSessions).toBe(true)
+      expect(cfg.prewarmChannels).toEqual([])
+      expect(cfg.prewarmMaxChannels).toBe(3)
+      expect(cfg.streamReplies).toBe(true)
+      expect(cfg.streamEditIntervalMs).toBe(700)
       expect(cfg.subagentTimeoutMs).toBe(0)
       expect(cfg.subagentStallTimeoutMs).toBe(10 * 60 * 1000)
       expect(cfg.turnStallTimeoutMs).toBe(10 * 60 * 1000)
       expect(cfg.subagentThreads).toBe('auto')
+      expect(cfg.subagentLiveFeed).toBe(true)
+      expect(cfg.subagentLiveFeedIntervalMs).toBe(2500)
       expect(cfg.discordLiveStatus).toBe(true)
       expect(cfg.dashboardMode).toBe('auto')
       expect(cfg.prWatchEnabled).toBe(true)
@@ -197,9 +229,18 @@ describe('security guards and token storage', () => {
       expect(cfg.prWatchArchiveOnClose).toBe(false)
       expect(cfg.ghBin).toBe('gh')
 
+      process.env.AGY_COORDINATOR_MODEL = 'gemini-4-hydrogen-low'
       process.env.AGY_COORDINATOR_EFFORT = 'medium'
       process.env.AGY_SUBAGENT_EFFORT = 'xhigh'
+      process.env.AGY_IDLE_TIMEOUT_MS = '0'
+      process.env.AGY_PREWARM_SESSIONS = 'false'
+      process.env.AGY_PREWARM_CHANNELS = '111, 222 , 333'
+      process.env.AGY_PREWARM_MAX = '5'
+      process.env.AGY_STREAM_REPLIES = 'false'
+      process.env.AGY_STREAM_EDIT_INTERVAL_MS = '800'
       process.env.AGY_SUBAGENT_THREADS = 'off'
+      process.env.AGY_SUBAGENT_LIVE_FEED = 'false'
+      process.env.AGY_SUBAGENT_LIVE_FEED_INTERVAL_MS = '3000'
       process.env.AGY_DISCORD_LIVE_STATUS = 'false'
       process.env.AGY_DASHBOARD = 'off'
       process.env.AGY_PR_WATCH = 'false'
@@ -207,10 +248,28 @@ describe('security guards and token storage', () => {
       process.env.AGY_PR_WATCH_ARCHIVE_ON_CLOSE = 'true'
       process.env.GH_BIN = '/usr/local/bin/gh'
       const custom = loadRuntimeConfig(dir)
+      expect(custom.coordinatorModel).toBe('gemini-4-hydrogen-low')
+      expect(custom.subagentModel).toBeUndefined()
       expect(custom.coordinatorEffort).toBe('medium')
       expect(custom.subagentEffort).toBe('xhigh')
+      expect(custom.idleTimeoutMs).toBe(0)
+      expect(custom.prewarmSessions).toBe(false)
+      expect(custom.prewarmChannels).toEqual(['111', '222', '333'])
+      expect(custom.prewarmMaxChannels).toBe(5)
+      expect(custom.streamReplies).toBe(false)
+      expect(custom.streamEditIntervalMs).toBe(800)
+
+      // Too-fast edit intervals fall back to safe default (700ms)
+      process.env.AGY_STREAM_EDIT_INTERVAL_MS = '50'
+      expect(loadRuntimeConfig(dir).streamEditIntervalMs).toBe(700)
       expect(custom.subagentThreads).toBe('off')
+      expect(custom.subagentLiveFeed).toBe(false)
+      expect(custom.subagentLiveFeedIntervalMs).toBe(3000)
       expect(custom.discordLiveStatus).toBe(false)
+
+      // Out-of-bounds live feed edit interval falls back to safe default (2500ms)
+      process.env.AGY_SUBAGENT_LIVE_FEED_INTERVAL_MS = '200'
+      expect(loadRuntimeConfig(dir).subagentLiveFeedIntervalMs).toBe(2500)
       expect(custom.dashboardMode).toBe('off')
       expect(custom.prWatchEnabled).toBe(false)
       expect(custom.prWatchIntervalMs).toBe(30_000)
