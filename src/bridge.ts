@@ -41,6 +41,7 @@ import {
   formatBusyThreadWorkerNotice,
   formatDurationShort,
 } from './discord-status.ts'
+import { waitForDiscordConnectivity } from './discord-login.ts'
 import { DiscordToolbox } from './discord-tools.ts'
 import { startDiscordMcpServer } from './mcp-server.ts'
 import {
@@ -1521,9 +1522,11 @@ async function handleInbound(msg: Message): Promise<void> {
 }
 
 let shuttingDown = false
-function shutdown(signal: string): void {
+const shutdownAbort = new AbortController()
+function shutdown(signal: string, exitCode = 0): void {
   if (shuttingDown) return
   shuttingDown = true
+  shutdownAbort.abort()
   dashboard?.stop()
   console.log(`[bridge] Received ${signal}, shutting down...`)
   voiceManager.disposeAll()
@@ -1532,8 +1535,8 @@ function shutdown(signal: string): void {
   subagents.disposeAll()
   sessions.disposeAll()
   mcpBridge.close()
-  setTimeout(() => process.exit(0), 2000)
-  void Promise.resolve(client.destroy()).finally(() => process.exit(0))
+  setTimeout(() => process.exit(exitCode), 2000)
+  void Promise.resolve(client.destroy()).finally(() => process.exit(exitCode))
 }
 
 process.on('exit', () => dashboard?.stop())
@@ -1546,4 +1549,14 @@ process.on('uncaughtException', err => {
   process.stderr.write(`[bridge] Uncaught exception: ${err}\n`)
 })
 
-await client.login(runtime.token)
+const discordReachable = await waitForDiscordConnectivity({
+  signal: shutdownAbort.signal,
+})
+if (discordReachable && !shuttingDown) {
+  try {
+    await client.login(runtime.token)
+  } catch (err) {
+    process.stderr.write(`[bridge] Discord login failed: ${err}\n`)
+    shutdown('LOGIN_FAILED', 1)
+  }
+}
