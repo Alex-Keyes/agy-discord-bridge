@@ -37,6 +37,22 @@ const MIN_UTTERANCE_BYTES = Math.floor(PCM_BYTES_PER_SEC * 0.25)
 /** Hard cap (~30s) per single utterance capture to bound memory */
 const MAX_UTTERANCE_BYTES = PCM_BYTES_PER_SEC * 30
 
+export interface VoiceSpeechStream {
+  /** Enqueue a ready-to-speak sentence/clause for immediate pipelined TTS synthesis and playback. */
+  push(text: string): void
+  /** Signal that no more chunks will arrive and wait for queued playback to finish. */
+  finish(): Promise<void>
+  /** Abort playback immediately and discard any remaining chunks. */
+  abort(): void
+  /** True once at least one non-empty chunk has been pushed. */
+  readonly hasChunks: boolean
+}
+
+export interface VoiceSpeechStreamOptions {
+  trailingSilenceMs?: number
+  onFirstAudio?: (info: { ttsDurationMs: number; engine: VoiceTtsEngine }) => void
+}
+
 export interface VoiceUtteranceEvent {
   guildId: string
   voiceChannelId: string
@@ -48,10 +64,16 @@ export interface VoiceUtteranceEvent {
   transcript: string
   audioDurationSec: number
   sttDurationMs: number
+  /** Timestamp (ms) right after STT completed and this turn began. */
+  turnStartedAt: number
+  /** Creates a live sentence-streaming TTS pipeline bound to this voice guild. */
+  createSpeechStream: (options?: VoiceSpeechStreamOptions) => VoiceSpeechStream
 }
 
 export interface VoiceUtteranceReply {
   spokenText?: string
+  /** Set true when the caller already streamed audio via `evt.createSpeechStream()`. */
+  alreadySpoken?: boolean
 }
 
 export interface VoiceSessionStatus {
@@ -90,6 +112,7 @@ interface ActiveGuildVoice {
   speaking: boolean
   playbackGen: number
   abortPlayback: (() => void) | null
+  abortStream?: (() => void) | null
   turnsHandled: number
   aloneTimer: ReturnType<typeof setTimeout> | null
   turnChain: Promise<void>
@@ -326,6 +349,8 @@ export class VoiceManager {
     const sess = this.guilds.get(guildId)
     if (!sess) return false
     sess.playbackGen += 1
+    sess.abortStream?.()
+    sess.abortStream = null
     sess.abortPlayback?.()
     sess.abortPlayback = null
     try {
@@ -333,6 +358,192 @@ export class VoiceManager {
     } catch {}
     sess.speaking = false
     return true
+  }
+
+  /**
+   * Creates a live sentence-by-sentence streaming TTS pipeline for a guild.
+   *
+   * Chunks pushed while an LLM response is still streaming start synthesizing
+   * immediately (pipelined up to 2 chunks ahead of playback) so the first
+   * sentence plays as soon as it completes, while subsequent sentences
+   * synthesize in parallel with playback.
+   */
+  createSpeechStream(guildId: string, options?: VoiceSpeechStreamOptions): VoiceSpeechStream {
+    const sess = this.guilds.get(guildId)
+    if (!sess || sess.destroyed) {
+      return {
+        push() {},
+        async finish() {},
+        abort() {},
+        get hasChunks() {
+          return false
+        },
+      }
+    }
+
+    const trailingSilenceMs = options?.trailingSilenceMs ?? 45
+    const maxPrefetchAhead = 2
+    const initialGen = sess.playbackGen
+
+    const pendingTexts: string[] = []
+    const synthQueue: Array<Promise<VoiceSynthesizeResult>> = []
+    let synthStartedCount = 0
+    let playCursor = 0
+    let started = false
+    let ended = false
+    let aborted = false
+    let hasChunks = false
+    let firstAudioNotified = false
+    let gen = -1
+    let wake: (() => void) | null = null
+    let loopPromise: Promise<void> | null = null
+
+    const notify = () => {
+      const fn = wake
+      wake = null
+      fn?.()
+    }
+
+    const isInvalid = () => aborted || sess.destroyed || (started && sess.playbackGen !== gen)
+
+    const pumpSynth = () => {
+      if (isInvalid()) return
+      while (
+        synthStartedCount < pendingTexts.length &&
+        synthStartedCount - playCursor < maxPrefetchAhead
+      ) {
+        const chunkText = pendingTexts[synthStartedCount]!
+        synthStartedCount += 1
+        synthQueue.push(
+          this.engine.synthesizeToPcmFile(chunkText, { trailingSilenceMs }),
+        )
+      }
+    }
+
+    const runLoop = async (): Promise<void> => {
+      try {
+        while (!isInvalid()) {
+          pumpSynth()
+
+          if (playCursor < synthQueue.length) {
+            const idx = playCursor
+            playCursor += 1
+            // Immediately kick off next chunk synthesis while awaiting/playing current chunk
+            pumpSynth()
+
+            let synth: VoiceSynthesizeResult
+            try {
+              synth = await synthQueue[idx]!
+            } catch (err) {
+              console.error(`[voice:${guildId}] TTS synthesis failed:`, err)
+              break
+            }
+
+            if (isInvalid() || synth.bytes === 0) {
+              rmSync(synth.pcmPath, { force: true })
+              if (isInvalid()) break
+              continue
+            }
+
+            if (!firstAudioNotified) {
+              firstAudioNotified = true
+              try {
+                options?.onFirstAudio?.({
+                  ttsDurationMs: synth.durationMs,
+                  engine: synth.engine,
+                })
+              } catch {}
+            }
+
+            try {
+              await this.playPcmFile(sess, synth.pcmPath, gen)
+            } finally {
+              rmSync(synth.pcmPath, { force: true })
+            }
+            continue
+          }
+
+          if (ended) break
+
+          await new Promise<void>(resolve => {
+            wake = resolve
+          })
+        }
+      } finally {
+        // Clean up any prefetched temp files that were never played (e.g. on barge-in/abort)
+        for (let i = playCursor; i < synthQueue.length; i++) {
+          void synthQueue[i]!
+            .then(res => {
+              rmSync(res.pcmPath, { force: true })
+            })
+            .catch(() => {})
+        }
+        if (sess.playbackGen === gen) {
+          sess.speaking = false
+          sess.abortPlayback = null
+          sess.abortStream = null
+        }
+      }
+    }
+
+    const ensureStarted = (): boolean => {
+      if (aborted || ended || sess.destroyed) return false
+      if (started) return sess.playbackGen === gen
+      if (sess.playbackGen !== initialGen) {
+        aborted = true
+        ended = true
+        return false
+      }
+      // Interrupt any prior speech cleanly and claim this playback generation
+      this.stopSpeaking(guildId)
+      gen = sess.playbackGen
+      sess.speaking = true
+      started = true
+      sess.abortStream = () => {
+        aborted = true
+        ended = true
+        notify()
+      }
+      loopPromise = runLoop()
+      return true
+    }
+
+    return {
+      push(text: string): void {
+        const clean = text.trim()
+        if (!clean || aborted || ended) return
+        if (!ensureStarted()) return
+        hasChunks = true
+        pendingTexts.push(clean)
+        pumpSynth()
+        notify()
+      },
+      async finish(): Promise<void> {
+        ended = true
+        notify()
+        if (loopPromise) {
+          await loopPromise
+        }
+      },
+      abort(): void {
+        aborted = true
+        ended = true
+        notify()
+        if (started && sess.playbackGen === gen) {
+          sess.playbackGen += 1
+          sess.abortPlayback?.()
+          sess.abortPlayback = null
+          sess.abortStream = null
+          try {
+            sess.player.stop(true)
+          } catch {}
+          sess.speaking = false
+        }
+      },
+      get hasChunks(): boolean {
+        return hasChunks
+      },
+    }
   }
 
   /**
@@ -349,62 +560,11 @@ export class VoiceManager {
     const chunks = splitIntoSpeechChunks(speechText)
     if (chunks.length === 0) return
 
-    // Interrupt any previous speech playback cleanly
-    this.stopSpeaking(guildId)
-    const gen = sess.playbackGen
-    sess.speaking = true
-
-    const synthQueue: Array<Promise<VoiceSynthesizeResult>> = []
-    const startSynth = (chunk: string) => this.engine.synthesizeToPcmFile(chunk)
-
-    // Kick off chunk 0 immediately
-    synthQueue.push(startSynth(chunks[0]!))
-
-    try {
-      for (let i = 0; i < chunks.length; i++) {
-        if (sess.destroyed || sess.playbackGen !== gen) break
-
-        // Prefetch next sentence while current sentence is awaited/played
-        if (i + 1 < chunks.length && !synthQueue[i + 1]) {
-          synthQueue.push(startSynth(chunks[i + 1]!))
-        }
-
-        let synth: VoiceSynthesizeResult
-        try {
-          synth = await synthQueue[i]!
-        } catch (err) {
-          console.error(`[voice:${guildId}] TTS synthesis failed:`, err)
-          break
-        }
-
-        if (sess.destroyed || sess.playbackGen !== gen || synth.bytes === 0) {
-          rmSync(synth.pcmPath, { force: true })
-          if (sess.destroyed || sess.playbackGen !== gen) break
-          continue
-        }
-
-        try {
-          await this.playPcmFile(sess, synth.pcmPath, gen)
-        } finally {
-          rmSync(synth.pcmPath, { force: true })
-        }
-      }
-    } finally {
-      // Clean up any prefetched temp files if playback was interrupted
-      for (const p of synthQueue) {
-        void p
-          .then(res => {
-            if (sess.destroyed || sess.playbackGen !== gen) {
-              rmSync(res.pcmPath, { force: true })
-            }
-          })
-          .catch(() => {})
-      }
-      if (sess.playbackGen === gen) {
-        sess.speaking = false
-        sess.abortPlayback = null
-      }
+    const stream = this.createSpeechStream(guildId, { trailingSilenceMs: 50 })
+    for (const chunk of chunks) {
+      stream.push(chunk)
     }
+    await stream.finish()
   }
 
   private playPcmFile(sess: ActiveGuildVoice, pcmPath: string, gen: number): Promise<void> {
@@ -666,6 +826,7 @@ export class VoiceManager {
       }
     }
 
+    const turnStartedAt = Date.now()
     sess.turnsHandled += 1
     console.log(
       `[voice:${sess.guildId}] @${username} (${stt.audioDurationSec.toFixed(1)}s audio, STT ${stt.durationMs}ms): "${transcript}"`,
@@ -682,9 +843,22 @@ export class VoiceManager {
       transcript,
       audioDurationSec: stt.audioDurationSec,
       sttDurationMs: stt.durationMs,
+      turnStartedAt,
+      createSpeechStream: opts =>
+        this.createSpeechStream(sess.guildId, {
+          ...opts,
+          onFirstAudio: info => {
+            const llmPlusTtsMs = Date.now() - turnStartedAt
+            const totalAfterSilenceMs = stt.durationMs + llmPlusTtsMs
+            console.log(
+              `[voice:${sess.guildId}] First audio in ${totalAfterSilenceMs}ms post-silence (STT ${stt.durationMs}ms, LLM+TTS ${llmPlusTtsMs}ms, TTS chunk0 ${info.ttsDurationMs}ms on ${info.engine})`,
+            )
+            opts?.onFirstAudio?.(info)
+          },
+        }),
     })
 
-    if (sess.destroyed || !reply?.spokenText?.trim()) return
+    if (sess.destroyed || reply?.alreadySpoken || !reply?.spokenText?.trim()) return
     await this.speak(sess.guildId, reply.spokenText)
   }
 
@@ -700,6 +874,8 @@ export class VoiceManager {
     }
 
     sess.playbackGen += 1
+    sess.abortStream?.()
+    sess.abortStream = null
     sess.abortPlayback?.()
     sess.abortPlayback = null
 

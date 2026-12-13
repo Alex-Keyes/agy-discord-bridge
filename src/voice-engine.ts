@@ -22,6 +22,7 @@ export interface VoiceSynthesizeOptions {
   engine?: VoiceTtsEngine
   voice?: string
   speed?: number
+  trailingSilenceMs?: number
 }
 
 export interface VoiceSynthesizeResult {
@@ -375,6 +376,7 @@ export class LocalVoiceEngine implements VoiceAudioEngine {
     const engine = opts?.engine ?? this.settings.ttsEngine
     const voice = opts?.voice ?? this.settings.ttsVoice
     const speed = opts?.speed ?? this.settings.ttsSpeed
+    const trailingSilenceMs = opts?.trailingSilenceMs
 
     try {
       const res = await this.sendCommand(
@@ -385,6 +387,7 @@ export class LocalVoiceEngine implements VoiceAudioEngine {
           engine,
           voice,
           speed,
+          ...(trailingSilenceMs !== undefined ? { trailing_silence_ms: trailingSilenceMs } : {}),
         },
         45_000,
       )

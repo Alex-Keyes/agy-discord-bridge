@@ -85,7 +85,7 @@ def load_audio_16k_mono(path: str, fmt: str) -> np.ndarray:
 def mono_float_to_discord_pcm48k_stereo(
     samples: np.ndarray,
     src_sr: int,
-    trailing_silence_ms: int = 100,
+    trailing_silence_ms: int = 50,
 ) -> bytes:
     """Resample mono float32 audio to 48kHz stereo s16le PCM bytes for Discord."""
     if samples.size == 0:
@@ -159,6 +159,31 @@ class VoiceWorker:
                 return onnx_files[0]
         return candidate
 
+    def _make_ort_session(self, model_path: Path) -> Any:
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = self.cpu_threads
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        avail = ort.get_available_providers()
+        if "CUDAExecutionProvider" in avail:
+            try:
+                return ort.InferenceSession(
+                    str(model_path),
+                    sess_options=so,
+                    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+                )
+            except Exception as exc:
+                log(f"CUDAExecutionProvider unavailable for {model_path.name} ({exc}); using CPU")
+
+        return ort.InferenceSession(
+            str(model_path),
+            sess_options=so,
+            providers=["CPUExecutionProvider"],
+        )
+
     def _get_kokoro(self) -> Any:
         if self._kokoro is None:
             from kokoro_onnx import Kokoro
@@ -170,8 +195,13 @@ class VoiceWorker:
                     f"(expected {model_path.name} and {voices_path.name})"
                 )
             t0 = time.perf_counter()
-            self._kokoro = Kokoro(str(model_path), str(voices_path))
-            log(f"Loaded kokoro-onnx ({model_path.name}) in {(time.perf_counter() - t0)*1000:.0f}ms")
+            sess = self._make_ort_session(model_path)
+            self._kokoro = Kokoro.from_session(sess, str(voices_path))
+            providers = sess.get_providers()
+            log(
+                f"Loaded kokoro-onnx ({model_path.name}, threads={self.cpu_threads}, "
+                f"providers={providers}) in {(time.perf_counter() - t0)*1000:.0f}ms"
+            )
         return self._kokoro
 
     def _get_piper(self, voice_name: str) -> Any:
@@ -185,9 +215,16 @@ class VoiceWorker:
             if not model_path.exists():
                 raise FileNotFoundError(f"Piper voice model not found: {model_path}")
             t0 = time.perf_counter()
-            self._piper = PiperVoice.load(str(model_path))
+            piper = PiperVoice.load(str(model_path))
+            sess = self._make_ort_session(model_path)
+            piper.session = sess
+            self._piper = piper
             self._piper_voice_name = str(model_path)
-            log(f"Loaded piper-tts ({model_path.name}) in {(time.perf_counter() - t0)*1000:.0f}ms")
+            providers = sess.get_providers()
+            log(
+                f"Loaded piper-tts ({model_path.name}, threads={self.cpu_threads}, "
+                f"providers={providers}) in {(time.perf_counter() - t0)*1000:.0f}ms"
+            )
         return self._piper
 
     def _resolve_tts_engine(self, requested: Optional[str]) -> str:
@@ -201,17 +238,45 @@ class VoiceWorker:
                 log("Kokoro model missing; falling back to piper")
                 return "piper"
             return "kokoro"
+        # Piper requested; fall back to kokoro if piper model is missing
+        if self._piper_model_path("en_US-lessac-medium").exists():
+            return "piper"
+        model_path, voices_path = self._kokoro_paths()
+        if model_path.exists() and voices_path.exists():
+            log("Piper model missing; falling back to kokoro")
+            return "kokoro"
         return "piper"
+
+    def _make_piper_syn_config(self, speed: float) -> Any:
+        try:
+            from piper_tts.config import SynthesisConfig
+        except ImportError:
+            try:
+                from piper.config import SynthesisConfig  # type: ignore
+            except ImportError:
+                return None
+        clamped = max(0.5, min(2.0, float(speed)))
+        return SynthesisConfig(length_scale=1.0 / clamped, sentence_silence=0.0)
 
     def warmup(self, tts_engine: Optional[str] = None) -> dict[str, Any]:
         t0 = time.perf_counter()
         self._get_whisper()
         engine = self._resolve_tts_engine(tts_engine)
         if engine == "kokoro":
-            self._get_kokoro()
+            kokoro = self._get_kokoro()
+            use_voice = (self.default_tts_voice or "af_heart").strip()
+            if use_voice.startswith("en_US-") or use_voice.startswith("en_GB-"):
+                use_voice = "af_heart"
+            # Prime ONNX runtime kernels so the first live sentence has no JIT stall
+            kokoro.create("Hi.", voice=use_voice, speed=self.default_tts_speed, lang="en-us")
         else:
             voice = self.default_tts_voice if engine == self.default_tts_engine else "en_US-lessac-medium"
-            self._get_piper(voice)
+            if "_" in voice and not voice.startswith("en_"):
+                voice = "en_US-lessac-medium"
+            piper = self._get_piper(voice)
+            syn_cfg = self._make_piper_syn_config(self.default_tts_speed)
+            for _ in (piper.synthesize("Hi.", syn_config=syn_cfg) if syn_cfg is not None else piper.synthesize("Hi.")):
+                pass
         return {
             "stt_model": self.stt_model_name,
             "tts_engine": engine,
@@ -279,6 +344,7 @@ class VoiceWorker:
         engine: Optional[str] = None,
         voice: Optional[str] = None,
         speed: Optional[float] = None,
+        trailing_silence_ms: Optional[int] = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         clean = text.strip()
@@ -294,6 +360,7 @@ class VoiceWorker:
 
         resolved_engine = self._resolve_tts_engine(engine)
         use_speed = float(speed if speed is not None else self.default_tts_speed)
+        pad_ms = 50 if trailing_silence_ms is None else max(0, int(trailing_silence_ms))
 
         if resolved_engine == "kokoro":
             kokoro = self._get_kokoro()
@@ -309,15 +376,23 @@ class VoiceWorker:
             if "_" in use_voice and not use_voice.startswith("en_"):
                 use_voice = "en_US-lessac-medium"
             piper = self._get_piper(use_voice)
+            syn_cfg = self._make_piper_syn_config(use_speed)
             chunks = []
             sample_rate = int(piper.config.sample_rate)
-            for chunk in piper.synthesize(clean):
+            gen = (
+                piper.synthesize(clean, syn_config=syn_cfg)
+                if syn_cfg is not None
+                else piper.synthesize(clean)
+            )
+            for chunk in gen:
                 chunks.append(chunk.audio_float_array)
                 sample_rate = int(chunk.sample_rate)
             samples_np = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
         audio_duration_s = float(samples_np.size) / sample_rate if sample_rate > 0 else 0.0
-        pcm_bytes = mono_float_to_discord_pcm48k_stereo(samples_np, sample_rate)
+        pcm_bytes = mono_float_to_discord_pcm48k_stereo(
+            samples_np, sample_rate, trailing_silence_ms=pad_ms
+        )
         Path(out_path).write_bytes(pcm_bytes)
 
         return {
@@ -352,6 +427,7 @@ class VoiceWorker:
                     engine=req.get("engine"),
                     voice=req.get("voice"),
                     speed=req.get("speed"),
+                    trailing_silence_ms=req.get("trailing_silence_ms"),
                 )
                 return {"id": req_id, "ok": True, "result": res}, False
             if cmd == "shutdown":
@@ -394,9 +470,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Local STT + TTS worker for agy-discord-bridge")
     parser.add_argument("--models-dir", default=os.environ.get("AGY_VOICE_MODELS_DIR", DEFAULT_MODELS_DIR))
     parser.add_argument("--stt-model", default=os.environ.get("AGY_VOICE_STT_MODEL", "base.en"))
-    parser.add_argument("--tts-engine", default=os.environ.get("AGY_VOICE_TTS_ENGINE", "kokoro"))
-    parser.add_argument("--tts-voice", default=os.environ.get("AGY_VOICE_TTS_VOICE", "af_heart"))
-    parser.add_argument("--tts-speed", type=float, default=float(os.environ.get("AGY_VOICE_TTS_SPEED", "1.05")))
+    parser.add_argument("--tts-engine", default=os.environ.get("AGY_VOICE_TTS_ENGINE", "piper"))
+    parser.add_argument("--tts-voice", default=os.environ.get("AGY_VOICE_TTS_VOICE", "en_US-lessac-medium"))
+    parser.add_argument("--tts-speed", type=float, default=float(os.environ.get("AGY_VOICE_TTS_SPEED", "1.1")))
     parser.add_argument("--cpu-threads", type=int, default=int(os.environ.get("AGY_VOICE_CPU_THREADS", "4")))
     parser.add_argument("--smoke-test", action="store_true", help="Run a local TTS -> PCM -> STT roundtrip check")
     args = parser.parse_args()

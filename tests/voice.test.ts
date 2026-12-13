@@ -21,6 +21,7 @@ import {
 } from '../src/voice-engine.ts'
 import { isVoiceUserAllowed, VoiceManager } from '../src/voice-manager.ts'
 import {
+  StreamingSpeechSegmenter,
   buildVoiceInboundPrompt,
   isLikelyHallucination,
   isVoiceStopCommand,
@@ -163,24 +164,28 @@ describe('voice access control and config', () => {
     setEnv('AGY_VOICE_ENABLED', undefined)
     setEnv('AGY_VOICE_TTS_ENGINE', undefined)
     setEnv('AGY_VOICE_TTS_VOICE', undefined)
+    setEnv('AGY_VOICE_TTS_SPEED', undefined)
     setEnv('AGY_VOICE_STT_MODEL', undefined)
     setEnv('AGY_VOICE_SILENCE_MS', undefined)
 
     const defaults = loadVoiceConfig(dir)
     expect(defaults.enabled).toBe(true)
     expect(defaults.sttModel).toBe('base.en')
-    expect(defaults.ttsEngine).toBe('kokoro')
-    expect(defaults.ttsVoice).toBe('af_heart')
-    expect(defaults.silenceMs).toBe(1000)
+    expect(defaults.ttsEngine).toBe('piper')
+    expect(defaults.ttsVoice).toBe('en_US-lessac-medium')
+    expect(defaults.ttsSpeed).toBe(1.1)
+    expect(defaults.silenceMs).toBe(550)
 
-    setEnv('AGY_VOICE_TTS_ENGINE', 'piper')
+    setEnv('AGY_VOICE_TTS_ENGINE', 'kokoro')
     setEnv('AGY_VOICE_STT_MODEL', 'tiny.en')
     setEnv('AGY_VOICE_SILENCE_MS', '1500')
+    setEnv('AGY_VOICE_TTS_SPEED', '1.25')
     const custom = loadVoiceConfig(dir)
-    expect(custom.ttsEngine).toBe('piper')
-    expect(custom.ttsVoice).toBe('en_US-lessac-medium')
+    expect(custom.ttsEngine).toBe('kokoro')
+    expect(custom.ttsVoice).toBe('af_heart')
     expect(custom.sttModel).toBe('tiny.en')
     expect(custom.silenceMs).toBe(1500)
+    expect(custom.ttsSpeed).toBe(1.25)
   })
 })
 
@@ -369,5 +374,193 @@ describe('VoiceManager utterance pipeline', () => {
     const leaveRes = manager.leave('guild-1')
     expect(leaveRes.ok).toBe(true)
     expect(manager.activeCount).toBe(0)
+  })
+
+  test('streams sentences to AudioPlayer before LLM turn finishes and cleans up on barge-in', async () => {
+    const dir = makeTempDir()
+    const access = defaultAccess()
+    access.allowFrom = ['user-1']
+    saveAccessFile(access, dir)
+
+    const synthesizedChunks: string[] = []
+    const playOrder: string[] = []
+    let playedFirstBeforeTurnFinished = false
+    let turnFinished = false
+
+    const fakeEngine: VoiceAudioEngine = {
+      async warmup(): Promise<VoiceWarmupResult> {
+        return { sttModel: 'base.en', ttsEngine: 'piper', warmupMs: 5 }
+      },
+      async transcribePcm(): Promise<VoiceTranscribeResult> {
+        return {
+          text: 'Give me a quick update',
+          audioDurationSec: 1.2,
+          durationMs: 90,
+          rms: 0.1,
+        }
+      },
+      async synthesizeToPcmFile(text: string): Promise<VoiceSynthesizeResult> {
+        synthesizedChunks.push(text)
+        const pcmPath = join(dir, `stream-${synthesizedChunks.length}.pcm`)
+        writeFileSync(pcmPath, Buffer.alloc(3840))
+        return {
+          pcmPath,
+          engine: 'piper',
+          voice: 'en_US-lessac-medium',
+          bytes: 3840,
+          audioDurationSec: 0.02,
+          durationMs: 12,
+        }
+      },
+      getSettings(): VoiceEngineSettings {
+        return {
+          sttModel: 'base.en',
+          ttsEngine: 'piper',
+          ttsVoice: 'en_US-lessac-medium',
+          ttsSpeed: 1.1,
+        }
+      },
+      updateSettings(patch) {
+        return {
+          sttModel: 'base.en',
+          ttsEngine: patch.ttsEngine ?? 'piper',
+          ttsVoice: patch.ttsVoice ?? 'en_US-lessac-medium',
+          ttsSpeed: patch.ttsSpeed ?? 1.1,
+        }
+      },
+      dispose() {},
+    }
+
+    const fakeClient = {
+      user: { id: 'bot-1' },
+      users: { fetch: async () => ({ username: 'alex' }) },
+      guilds: { cache: new Map() },
+    } as unknown as import('discord.js').Client
+
+    class FakePlayer extends EventEmitter {
+      play(_resource: unknown) {
+        playOrder.push(`chunk-${playOrder.length + 1}`)
+        if (playOrder.length === 1 && !turnFinished) {
+          playedFirstBeforeTurnFinished = true
+        }
+        setTimeout(() => this.emit(AudioPlayerStatus.Idle), 10)
+      }
+      stop() {}
+    }
+
+    const fakePlayer = new FakePlayer()
+    const manager = new VoiceManager({
+      client: fakeClient,
+      accessStore: new AccessStore(dir, false),
+      engine: fakeEngine,
+      config: loadVoiceConfig(dir),
+      handleUtterance: async evt => {
+        const stream = evt.createSpeechStream()
+        const seg = new StreamingSpeechSegmenter()
+
+        // Simulate streaming deltas from agy with delay between sentences
+        for (const delta of ['All tests are green. ', 'Starting the build ']) {
+          for (const chunk of seg.push(delta)) stream.push(chunk)
+        }
+        // Wait briefly so chunk 0 synthesizes & starts playing BEFORE turn ends!
+        await new Promise(r => setTimeout(r, 40))
+
+        for (const chunk of seg.push('right now.')) stream.push(chunk)
+        for (const tail of seg.flush()) stream.push(tail)
+
+        turnFinished = true
+        await stream.finish()
+        return { alreadySpoken: true }
+      },
+    })
+
+    const fakeSession = {
+      guildId: 'guild-2',
+      voiceChannelId: 'vc-2',
+      voiceChannelName: 'Lounge',
+      textChannelId: 'text-2',
+      parentChannelId: null,
+      connection: { destroy() {} },
+      player: fakePlayer,
+      activeCaptures: new Set<string>(),
+      muted: false,
+      speaking: false,
+      playbackGen: 0,
+      abortPlayback: null,
+      abortStream: null,
+      turnsHandled: 0,
+      aloneTimer: null,
+      turnChain: Promise.resolve(),
+      destroyed: false,
+    }
+    ;(manager as unknown as { guilds: Map<string, unknown> }).guilds.set('guild-2', fakeSession)
+
+    manager.enqueueUtterance(fakeSession as never, 'user-1', 'alex', Buffer.alloc(60_000))
+    await fakeSession.turnChain
+
+    expect(playedFirstBeforeTurnFinished).toBe(true)
+    expect(synthesizedChunks).toEqual(['All tests are green.', 'Starting the build right now.'])
+    expect(playOrder).toEqual(['chunk-1', 'chunk-2'])
+    expect(existsSync(join(dir, 'stream-1.pcm'))).toBe(false)
+    expect(existsSync(join(dir, 'stream-2.pcm'))).toBe(false)
+
+    // Verify stopSpeaking cleanly aborts an idle-waiting speech stream
+    const pendingStream = manager.createSpeechStream('guild-2')
+    pendingStream.push('Wait for second sentence.')
+    await new Promise(r => setTimeout(r, 25))
+    expect(manager.stopSpeaking('guild-2')).toBe(true)
+    await pendingStream.finish()
+    expect(fakeSession.speaking).toBe(false)
+  })
+})
+
+describe('StreamingSpeechSegmenter', () => {
+  test('emits first complete sentence immediately without splitting filenames or abbreviations', () => {
+    const seg = new StreamingSpeechSegmenter()
+    expect(seg.push('Dr. Smith fixed src/bridge.ts')).toEqual([])
+    expect(seg.push(' today! Next up ')).toEqual(['Dr. Smith fixed src/bridge.ts today!'])
+    expect(seg.push('is the deploy.')).toEqual([])
+    expect(seg.flush()).toEqual(['Next up is the deploy.'])
+  })
+
+  test('splits a long opening sentence on an early clause for low TTFA', () => {
+    const seg = new StreamingSpeechSegmenter({ firstClauseMinChars: 45 })
+    const out = seg.push('I checked the pull request and the test suite, and everything looks solid ')
+    expect(out).toEqual(['I checked the pull request and the test suite,'])
+    expect(seg.flush()).toEqual(['and everything looks solid.'])
+  })
+
+  test('suppresses NO_REPLY sentinels streamed token-by-token', () => {
+    const seg = new StreamingSpeechSegmenter()
+    expect(seg.push('NO')).toEqual([])
+    expect(seg.push('_REP')).toEqual([])
+    expect(seg.push('LY')).toEqual([])
+    expect(seg.flush()).toEqual([])
+    expect(seg.hasEmitted).toBe(false)
+  })
+
+  test('skips fenced code blocks and emits friendly cue for code-only replies', () => {
+    const seg1 = new StreamingSpeechSegmenter()
+    const a = seg1.push('Here is the snippet:\n```ts\nconst x = 1\n```\nAll ')
+    const b = seg1.push('done.')
+    const c = seg1.flush()
+    expect([...a, ...b, ...c]).toEqual(['Here is the snippet:', 'All done.'])
+
+    const seg2 = new StreamingSpeechSegmenter()
+    expect(seg2.push('```bash\nbun test\n```')).toEqual([])
+    expect(seg2.flush()).toEqual(['I shared a code snippet in the text channel.'])
+  })
+
+  test('enforces maxSpeechChars budget across streamed chunks', () => {
+    const seg = new StreamingSpeechSegmenter({ maxSpeechChars: 95 })
+    const chunks = [
+      ...seg.push('First sentence is crisp and clear. '),
+      ...seg.push('Second sentence adds way too many extra details that exceed our spoken budget. '),
+      ...seg.push('Third sentence should be ignored.'),
+      ...seg.flush(),
+    ]
+    expect(chunks[0]).toBe('First sentence is crisp and clear.')
+    expect(chunks.join(' ')).toContain('Check the text channel for the full details.')
+    expect(chunks.join(' ')).not.toContain('Third sentence')
   })
 })

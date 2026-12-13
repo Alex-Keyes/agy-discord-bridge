@@ -393,21 +393,21 @@ export function loadVoiceConfig(stateDir = getStateDir()): VoiceConfig {
 
   const sttModel = process.env.AGY_VOICE_STT_MODEL?.trim() || 'base.en'
 
-  const rawEngine = (process.env.AGY_VOICE_TTS_ENGINE ?? 'kokoro').trim().toLowerCase()
-  const ttsEngine: VoiceTtsEngine = rawEngine === 'piper' ? 'piper' : 'kokoro'
+  const rawEngine = (process.env.AGY_VOICE_TTS_ENGINE ?? 'piper').trim().toLowerCase()
+  const ttsEngine: VoiceTtsEngine = rawEngine === 'kokoro' ? 'kokoro' : 'piper'
 
   const defaultVoice = ttsEngine === 'piper' ? 'en_US-lessac-medium' : 'af_heart'
   const ttsVoice = process.env.AGY_VOICE_TTS_VOICE?.trim() || defaultVoice
 
-  const speedRaw = Number(process.env.AGY_VOICE_TTS_SPEED ?? 1.05)
+  const speedRaw = Number(process.env.AGY_VOICE_TTS_SPEED ?? 1.1)
   const ttsSpeed =
-    Number.isFinite(speedRaw) && speedRaw >= 0.5 && speedRaw <= 2.0 ? speedRaw : 1.05
+    Number.isFinite(speedRaw) && speedRaw >= 0.5 && speedRaw <= 2.0 ? speedRaw : 1.1
 
-  const silenceRaw = Number(process.env.AGY_VOICE_SILENCE_MS ?? 1000)
+  const silenceRaw = Number(process.env.AGY_VOICE_SILENCE_MS ?? 550)
   const silenceMs =
-    Number.isFinite(silenceRaw) && silenceRaw >= 300 && silenceRaw <= 5000
+    Number.isFinite(silenceRaw) && silenceRaw >= 250 && silenceRaw <= 5000
       ? Math.floor(silenceRaw)
-      : 1000
+      : 550
 
   const maxCharsRaw = Number(process.env.AGY_VOICE_MAX_SPEECH_CHARS ?? 1200)
   const maxSpeechChars =

@@ -63,7 +63,12 @@ import { SubagentManager, formatCompletedUpdatesBlock } from './subagent-manager
 import { TerminalDashboard } from './terminal-dashboard.ts'
 import { LocalVoiceEngine } from './voice-engine.ts'
 import { VoiceManager } from './voice-manager.ts'
-import { buildVoiceInboundPrompt } from './voice-speech.ts'
+import {
+  StreamingSpeechSegmenter,
+  buildVoiceInboundPrompt,
+  prepareTextForSpeech,
+  splitIntoSpeechChunks,
+} from './voice-speech.ts'
 
 const stateDir = getStateDir()
 const runtime = loadRuntimeConfig(stateDir)
@@ -81,9 +86,14 @@ const client = new Client({
   partials: [Partials.Channel],
 })
 
+interface VoiceReplyCapture {
+  texts: string[]
+  onToolReply?: (text: string) => void
+}
+
 const channelLabels = new Map<string, string>()
 const lastBusyNoticeAt = new Map<string, number>()
-const voiceReplyCaptures = new Map<string, string[]>()
+const voiceReplyCaptures = new Map<string, VoiceReplyCapture>()
 const authAlerts = new AuthAlertTracker()
 
 const BUSY_NOTICE_IMMEDIATE_AGE_MS = 5_000
@@ -152,10 +162,15 @@ const toolbox = new DiscordToolbox(
     } else {
       sessions?.markReplied(targetChatId, parentChannelId)
       if (text) {
-        const bucket =
+        const capture =
           voiceReplyCaptures.get(targetChatId) ??
           (parentChannelId ? voiceReplyCaptures.get(parentChannelId) : undefined)
-        if (bucket) bucket.push(text)
+        if (capture) {
+          capture.texts.push(text)
+          try {
+            capture.onToolReply?.(text)
+          } catch {}
+        }
       }
     }
   },
@@ -412,28 +427,91 @@ voiceManager = new VoiceManager({
     }
   },
   handleUtterance: async evt => {
-    const ch = await toolbox.fetchAllowedChannel(evt.textChannelId)
+    const cachedCh = client.channels.cache.get(evt.textChannelId)
+    const ch =
+      cachedCh && cachedCh.isTextBased()
+        ? cachedCh
+        : await toolbox.fetchAllowedChannel(evt.textChannelId)
     const textChannelName =
       'name' in ch && typeof ch.name === 'string' && ch.name ? ch.name : undefined
     const channelLabel = textChannelName ? `#${textChannelName}` : evt.textChannelId
     channelLabels.set(evt.textChannelId, channelLabel)
 
-    // Mirror the spoken transcript into text chat for full visibility
+    // Mirror the spoken transcript into text chat in parallel so Discord REST never delays agy
+    let transcriptPostPromise: Promise<void> = Promise.resolve()
     if (isSendable(ch)) {
-      try {
-        const sent = await ch.send({
-          content: `🎙️ **@${evt.username}**: ${evt.transcript}`,
-          allowedMentions: { parse: [] },
-        })
-        if (sent?.id) toolbox.noteSent(sent.id)
-      } catch (err) {
-        console.error(`[voice] Failed to post transcript to ${evt.textChannelId}:`, err)
-      }
+      transcriptPostPromise = (async () => {
+        try {
+          const sent = await ch.send({
+            content: `🎙️ **@${evt.username}**: ${evt.transcript}`,
+            allowedMentions: { parse: [] },
+          })
+          if (sent?.id) toolbox.noteSent(sent.id)
+        } catch (err) {
+          console.error(`[voice] Failed to post transcript to ${evt.textChannelId}:`, err)
+        }
+      })()
     }
 
     const stopTyping = startChannelTyping(evt.textChannelId)
-    const capturedReplies: string[] = []
-    voiceReplyCaptures.set(evt.textChannelId, capturedReplies)
+    const speechStream = evt.createSpeechStream({ trailingSilenceMs: 45 })
+    const segmenter = new StreamingSpeechSegmenter({
+      maxSpeechChars: voiceConfig.maxSpeechChars,
+    })
+    let repliedViaTool = false
+    let spokenViaTool = false
+
+    const pushFullTextToSpeech = (rawText: string) => {
+      const cleaned = prepareTextForSpeech(rawText, voiceConfig.maxSpeechChars)
+      if (!cleaned) return
+      for (const chunk of splitIntoSpeechChunks(cleaned)) {
+        speechStream.push(chunk)
+      }
+    }
+
+    const capture: VoiceReplyCapture = {
+      texts: [],
+      onToolReply: text => {
+        repliedViaTool = true
+        if (!segmenter.hasEmitted) {
+          spokenViaTool = true
+          pushFullTextToSpeech(text)
+        }
+      },
+    }
+    voiceReplyCaptures.set(evt.textChannelId, capture)
+
+    let textStreamer: StreamingReplyController | null = null
+    const access = accessStore.load()
+    if (runtime.streamReplies && isSendable(ch)) {
+      const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
+      const chunkMode = access.chunkMode ?? 'newline'
+      textStreamer = new StreamingReplyController({
+        chunkLimit: limit,
+        chunkMode,
+        editIntervalMs: runtime.streamEditIntervalMs,
+        sendChunk: async (content): Promise<StreamedMessageHandle | null> => {
+          // Ensure transcript mirror appears above the assistant reply
+          await transcriptPostPromise
+          const sent = (await ch.send(content)) as Message
+          if (!sent?.id) return null
+          toolbox.noteSent(sent.id)
+          const sentRef = sent
+          return {
+            id: sentRef.id,
+            edit: async nextContent => {
+              await sentRef.edit({ content: nextContent })
+            },
+            delete: async () => {
+              await sentRef.delete()
+            },
+          }
+        },
+        onError: err => {
+          console.warn(`[voice] Stream text mirror warning for ${evt.textChannelId}:`, err)
+        },
+      })
+    }
 
     try {
       const completedUpdates = subagents.drainCompletedUpdates(evt.textChannelId)
@@ -450,30 +528,84 @@ voiceManager = new VoiceManager({
       })
 
       const session = sessions.get(evt.textChannelId)
-      const turnResult = await session.send(prompt, {
-        channelLabel,
-        author: evt.username,
-        preview: `🎙 ${evt.transcript}`,
-        modeLabel: 'voice',
-      })
+      const turnResult = await session.send(
+        prompt,
+        {
+          channelLabel,
+          author: evt.username,
+          preview: `🎙 ${evt.transcript}`,
+          modeLabel: 'voice',
+        },
+        {
+          onTextDelta: (delta, stepIndex) => {
+            if (!repliedViaTool) {
+              for (const chunk of segmenter.push(delta, stepIndex)) {
+                speechStream.push(chunk)
+              }
+            }
+            textStreamer?.onTextDelta(delta, stepIndex)
+          },
+          onRepliedViaTool: () => {
+            repliedViaTool = true
+            textStreamer?.abort()
+          },
+        },
+      )
 
       if (turnResult.repliedViaTool) {
+        textStreamer?.abort()
         session.logDeliveryOutcome('replied via Discord tool + voice')
-        const spoken = capturedReplies.join('\n').trim() || turnResult.response.trim()
-        return spoken ? { spokenText: spoken } : null
+        if (!spokenViaTool) {
+          for (const tail of segmenter.flush()) {
+            speechStream.push(tail)
+          }
+          if (!speechStream.hasChunks) {
+            const spoken = capture.texts.join('\n').trim() || turnResult.response.trim()
+            if (spoken) pushFullTextToSpeech(spoken)
+          }
+        }
+        await Promise.all([transcriptPostPromise, speechStream.finish()])
+        return { alreadySpoken: true }
       }
 
       if (!shouldSuppressFallbackReply(turnResult, { isDynamic: false })) {
         const text = turnResult.response.trim()
-        if (!text) return null
-        await sendTextToChannel(evt.textChannelId, text, accessStore.load())
-        session.logDeliveryOutcome('posted to Discord + voice')
-        return { spokenText: text }
+        for (const tail of segmenter.flush()) {
+          speechStream.push(tail)
+        }
+        if (!speechStream.hasChunks && text) {
+          pushFullTextToSpeech(text)
+        }
+
+        const textDelivery = (async () => {
+          await transcriptPostPromise
+          if (!text) return
+          if (textStreamer) {
+            const outcome = await textStreamer.finalize(text)
+            if (ch.isThread()) {
+              prWatcher.observeText(ch.id, text, { parentChannelId: ch.parentId })
+            }
+            session.logDeliveryOutcome(
+              outcome.usedStreaming ? 'streamed to Discord + voice' : 'posted to Discord + voice',
+            )
+          } else {
+            await sendTextToChannel(evt.textChannelId, text, accessStore.load())
+            session.logDeliveryOutcome('posted to Discord + voice')
+          }
+        })()
+
+        await Promise.all([textDelivery, speechStream.finish()])
+        return { alreadySpoken: true }
       }
 
+      textStreamer?.abort()
+      speechStream.abort()
+      await transcriptPostPromise
       session.logDeliveryOutcome('silent (NO_REPLY)', true)
       return null
     } catch (err) {
+      textStreamer?.abort()
+      speechStream.abort()
       const errMsg = err instanceof Error ? err.message : String(err)
       console.error(`[voice] Error handling utterance in ${evt.textChannelId}:`, errMsg)
       if (isAuthRequiredError(err)) {
@@ -496,7 +628,8 @@ voiceManager = new VoiceManager({
         spokenText: 'I ran into an error handling that. Check the text channel for details.',
       }
     } finally {
-      if (voiceReplyCaptures.get(evt.textChannelId) === capturedReplies) {
+      textStreamer?.abort()
+      if (voiceReplyCaptures.get(evt.textChannelId) === capture) {
         voiceReplyCaptures.delete(evt.textChannelId)
       }
       stopTyping()
@@ -799,6 +932,14 @@ async function handleVoiceJoin(msg: Message): Promise<boolean> {
     return true
   }
   const parentId = msg.channel.isThread() ? msg.channel.parentId : null
+  // Pre-warm the bound channel's agy session in parallel with voice handshake/warmup
+  const joinLabel =
+    'name' in msg.channel && typeof msg.channel.name === 'string' && msg.channel.name
+      ? `#${msg.channel.name}`
+      : msg.channelId
+  channelLabels.set(msg.channelId, joinLabel)
+  sessions.prewarm([msg.channelId], () => joinLabel)
+
   const res = await voiceManager.join(member, msg.channelId, parentId)
   const sent = await msg.reply(res.message)
   toolbox.noteSent(sent.id)
@@ -915,8 +1056,8 @@ async function handleVoiceSubcommand(msg: Message, args: string[]): Promise<bool
   const vs = msg.guild ? voiceManager.getStatus(msg.guild.id) : null
   const lines = [
     `**Voice Status** (${voiceManager.enabled ? (vs ? `connected to **${vs.voiceChannelName}**` : 'idle') : 'disabled'})`,
-    `- **STT**: \`faster-whisper\` (\`${cfg.sttModel}\`, local CPU int8)`,
-    `- **TTS**: \`${cfg.ttsEngine}\` (voice: \`${cfg.ttsVoice}\`, speed: \`${cfg.ttsSpeed}x\`)`,
+    `- **STT**: \`faster-whisper\` (\`${cfg.sttModel}\`, local CPU int8, cutoff \`${voiceConfig.silenceMs}ms\`)`,
+    `- **TTS**: \`${cfg.ttsEngine}\` (voice: \`${cfg.ttsVoice}\`, speed: \`${cfg.ttsSpeed}x\`, live sentence streaming)`,
     vs
       ? `- **Session**: bound to <#${vs.textChannelId}> | listening: ${vs.muted ? 'paused' : 'active'} | speaking: ${vs.speaking ? 'yes' : 'no'} | turns: ${vs.turnsHandled}`
       : `- **Commands**: \`!join\`, \`!leave\`, \`!agy voice engine <kokoro|piper>\`, \`!agy voice voice <name>\`, \`!agy voice stop\`, \`!agy voice mute|unmute\``,
